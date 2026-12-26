@@ -4,7 +4,7 @@ use swash::scale::image::Content;
 
 use crate::burmese::{fit_scale, phrases};
 use crate::settings;
-use crate::text::{Metrics, Text};
+use crate::text::{Metrics, Shaped, Text};
 
 /// How a cell's text looks. Cells with the same look can be drawn together.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -106,8 +106,7 @@ struct Painter<'a, 'b> {
 
 impl Painter<'_, '_> {
     /// Draw shaped text starting at `x`, scaled by `scale`.
-    fn run(&mut self, text: &str, x: f32, baseline: f32, size: f32, scale: (f32, f32), look: Look) {
-        let shaped = self.text.shape(text, look.bold);
+    fn run(&mut self, shaped: &Shaped, x: f32, baseline: f32, size: f32, scale: (f32, f32), look: Look) {
         for g in &shaped.glyphs {
             let gx = x + g.x * size * scale.0;
             let quarter = (gx * 4.0).round() as i32;
@@ -132,6 +131,23 @@ impl Painter<'_, '_> {
 
 fn is_line_drawing(c: char) -> bool {
     matches!(c, '\u{2500}'..='\u{259F}')
+}
+
+/// How much to shrink a symbol that is wider than its cells, as those borrowed from other fonts
+/// often are. It may use half of a blank cell after it, to stay easy to read.
+fn symbol_fit(c: char, columns: f32, wide: bool, blank_after: bool) -> f32 {
+    // Letters all keep one size, so that words look even. Unicode counts a few signs, such as
+    // ℹ, as letters.
+    if c.is_alphanumeric() && !('\u{2000}'..'\u{2C00}').contains(&c) {
+        return 1.0;
+    }
+    let room = match (wide, blank_after) {
+        (true, _) => 2.0,
+        (false, true) => 1.5,
+        (false, false) => 1.0,
+    };
+    // Signs in the main font can be a hair wider than a cell. Leave those alone.
+    if columns > room + 0.1 { room / columns } else { 1.0 }
 }
 
 pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, padding: f32, frame: &Frame) {
@@ -179,7 +195,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, paddin
                 draw_cursor(canvas, x_of(p.start) + left, top, (right - left).max(2.0), ch, shape, true);
             }
             let mut painter = Painter { canvas: &mut *canvas, text: &mut *text, size };
-            painter.run(&letters, x_of(p.start), baseline, burmese_size, (scale, 1.0), look);
+            painter.run(&shaped, x_of(p.start), baseline, burmese_size, (scale, 1.0), look);
             painter.lines(x_of(p.start), baseline, space, look);
         }
 
@@ -200,28 +216,34 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, paddin
             }
             let mut letters = String::from(cell.letter);
             letters.extend(&cell.marks);
+            let shaped = painter.text.shape(&letters, look.bold);
             if is_line_drawing(cell.letter) {
-                painter.run(&letters, x_of(col), top + m.box_baseline, size, m.box_scale, look);
+                painter.run(&shaped, x_of(col), top + m.box_baseline, size, m.box_scale, look);
             } else {
-                painter.run(&letters, x_of(col), baseline, size, (1.0, 1.0), look);
+                let blank_after = cells.get(col + 1).is_some_and(|c| c.letter == ' ');
+                let fit = symbol_fit(cell.letter, shaped.width * size / cw, cell.wide, blank_after);
+                // Shrink towards the middle of the line instead of its foot.
+                painter.run(&shaped, x_of(col), baseline - (1.0 - fit) * size * 0.35, size * fit, (1.0, 1.0), look);
             }
         }
 
         if let Some((col, _)) = frame.typing_at.filter(|t| t.1 == row && !frame.composing.is_empty()) {
             let look = Look { colour: settings::FOREGROUND, underline: true, ..Look::default() };
-            let width = painter.text.shape(&frame.composing, false).width * burmese_size;
+            let shaped = painter.text.shape(&frame.composing, false);
+            let width = shaped.width * burmese_size;
             painter.canvas.fill(x_of(col), top, width + 2.0, ch, settings::SELECTION);
-            painter.run(&frame.composing, x_of(col), baseline, burmese_size, (1.0, 1.0), look);
+            painter.run(&shaped, x_of(col), baseline, burmese_size, (1.0, 1.0), look);
             painter.lines(x_of(col), baseline, width, look);
         }
     }
 
     if let Some(note) = &frame.note {
         let look = Look { colour: settings::BACKGROUND, ..Look::default() };
-        let width = text.shape(note, false).width * size + cw * 2.0;
+        let shaped = text.shape(note, false);
+        let width = shaped.width * size + cw * 2.0;
         let x = canvas.width as f32 - padding - width;
         canvas.fill(x, padding, width, ch, settings::NOTE);
-        Painter { canvas, text, size }.run(note, x + cw, padding + m.baseline, size, (1.0, 1.0), look);
+        Painter { canvas, text, size }.run(&shaped, x + cw, padding + m.baseline, size, (1.0, 1.0), look);
     }
 }
 
@@ -264,5 +286,34 @@ mod tests {
         let (empty, _) = picture(&mut text, Frame::default());
         let composing = Frame { typing_at: Some((2, 0)), composing: "ကျ".into(), ..Frame::default() };
         assert!(picture(&mut text, composing).0 != empty);
+    }
+
+    #[test]
+    fn symbols_leave_the_next_letter_alone() {
+        let Ok(mut text) = Text::new() else { return };
+        for symbol in ['⚠', '✔', '⏸', 'ℹ', '●'] {
+            for (blanks, room) in [(0, 1.0), (1, 1.5)] {
+                // The letter after the symbol is invisible, so any ink there is the symbol's.
+                let hidden = Look { colour: settings::BACKGROUND, ..Look::default() };
+                let cell = |letter, look| Cell { letter, look, background: settings::BACKGROUND, ..Cell::default() };
+                let mut cells = vec![cell(symbol, Look { colour: 0xffffff, ..Look::default() })];
+                cells.resize(1 + blanks, cell(' ', hidden));
+                cells.push(cell('x', hidden));
+                let (pixels, cw) = picture(&mut text, Frame { cells, ..Frame::default() });
+                let end = (cw as f32 * room).ceil() as usize + 1; // one pixel for soft edges
+                let spilled = pixels.chunks(10 * cw).any(|line| line[end..].iter().any(|&p| p != settings::BACKGROUND));
+                assert!(!spilled, "{symbol} with {blanks} blanks after it");
+            }
+        }
+    }
+
+    #[test]
+    fn only_wide_symbols_shrink() {
+        assert_eq!(symbol_fit('⚠', 1.05, false, false), 1.0);
+        assert_eq!(symbol_fit('⚠', 2.0, false, false), 0.5);
+        assert_eq!(symbol_fit('⚠', 1.5, false, true), 1.0);
+        assert_eq!(symbol_fit('⚠', 2.0, true, false), 1.0);
+        assert_eq!(symbol_fit('ℹ', 2.0, false, false), 0.5);
+        assert_eq!(symbol_fit('म', 1.5, false, false), 1.0);
     }
 }
