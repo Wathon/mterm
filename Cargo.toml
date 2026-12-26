@@ -1,0 +1,25 @@
+[package]
+name = "mterm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A terminal that draws Burmese properly and keeps columns lined up"
+publish = false
+
+[dependencies]
+alacritty_terminal = "0.26"
+arboard = { version = "3", default-features = false }
+fontdb = "0.24"
+harfrust = "0.16"
+smithay-clipboard = "0.7.3"
+softbuffer = "0.4"
+swash = "0.2"
+
+winit = "0.30"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+unicode-width = "0.2"
