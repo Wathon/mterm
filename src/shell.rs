@@ -57,6 +57,22 @@ pub fn folder(shell: u32) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{shell}/cwd")).ok().filter(|folder| folder.is_dir())
 }
 
+/// The program running in front of a shell, if there is one.
+pub fn running(shell: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{shell}/stat")).ok()?;
+    let name = fs::read_to_string(format!("/proc/{}/comm", front_group(&stat)?)).unwrap_or_default();
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    Some(if name.is_empty() { "A program".to_owned() } else { name })
+}
+
+/// Find what is in front of a shell from its line in /proc. None means the shell itself.
+fn front_group(stat: &str) -> Option<&str> {
+    // The shell's name comes first, in brackets, and may hold spaces and brackets of its own.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let (own, front) = (*fields.get(2)?, *fields.get(5)?);
+    (front != own && front != "-1").then_some(front)
+}
+
 /// Start the shell in the folder mterm was started from. The number is the shell's process id.
 pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(Engine, Notifier, u32)> {
     let config = Config {
@@ -92,4 +108,18 @@ pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(
     let notifier = Notifier(events.channel());
     events.spawn();
     Ok((engine, notifier, shell))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_when_a_program_is_running() {
+        assert_eq!(front_group("410 (bash) S 400 410 410 34817 410 4194304"), None);
+        assert_eq!(front_group("410 (bash) S 400 410 410 34817 522 4194304"), Some("522"));
+        assert_eq!(front_group("410 (a) b (c) S 400 410 410 34817 522 4194304"), Some("522"));
+        assert_eq!(front_group("410 (bash) S 400 410 410 0 -1 4194304"), None);
+        assert_eq!(front_group(""), None);
+    }
 }

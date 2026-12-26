@@ -38,6 +38,8 @@ use crate::text::{Metrics, Text};
 
 /// Redraw at most this often, however fast a program prints.
 const FRAME_TIME: Duration = Duration::from_millis(8);
+/// How long the warning about closing stays, and how long you have to close again.
+const CLOSE_AGAIN: Duration = Duration::from_secs(5);
 
 struct Open {
     window: Rc<Window>,
@@ -65,6 +67,8 @@ struct App {
     focused: bool,
     /// A short message for the user, and when to take it away.
     note: Option<(String, Instant)>,
+    /// When the user was last warned that closing would stop a program.
+    warned: Option<Instant>,
     dirty: bool,
     drawn: Instant,
 }
@@ -86,6 +90,7 @@ fn main() {
         composing: String::new(),
         focused: false,
         note: None,
+        warned: None,
         dirty: true,
         drawn: Instant::now(),
     };
@@ -259,6 +264,18 @@ impl App {
     fn show_note(&mut self, note: String, time: Duration) {
         self.note = Some((note, Instant::now() + time));
         self.dirty = true;
+    }
+
+    /// Close the window. If that would stop a program, warn first and wait for a second try.
+    fn close(&mut self, events: &ActiveEventLoop) {
+        let running = self.open.as_ref().and_then(|open| shell::running(open.shell_id));
+        match running {
+            Some(name) if self.warned.is_none_or(|at| at.elapsed() > CLOSE_AGAIN) => {
+                self.warned = Some(Instant::now());
+                self.show_note(format!("{name} is still running. Close again to stop it."), CLOSE_AGAIN);
+            }
+            _ => events.exit(),
+        }
     }
 
     fn type_text(&mut self, bytes: Vec<u8>) {
@@ -492,7 +509,7 @@ impl ApplicationHandler<Event> for App {
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::CloseRequested => self.close(events),
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(area) => self.resize(area, false),
             WindowEvent::ScaleFactorChanged { .. } => {
