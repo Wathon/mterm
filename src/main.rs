@@ -20,7 +20,7 @@ use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{TermMode, viewport_to_point};
+use alacritty_terminal::term::{ClipboardType, TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, CursorShape as EngineCursor, NamedColor, Rgb};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -61,6 +61,8 @@ struct App {
     wheel: f64,
     composing: String,
     focused: bool,
+    /// A short message for the user, and when to take it away.
+    note: Option<(String, Instant)>,
     dirty: bool,
     drawn: Instant,
 }
@@ -80,7 +82,8 @@ fn main() {
         clicks: (0, None, Point::default()),
         wheel: 0.0,
         composing: String::new(),
-        focused: true,
+        focused: false,
+        note: None,
         dirty: true,
         drawn: Instant::now(),
     };
@@ -157,7 +160,7 @@ fn colour(c: Color, set: &Colors) -> u32 {
 
 impl Open {
     /// Copy what is on screen out of the engine, so the shell is not held up while we draw.
-    fn frame(&self, focused: bool, composing: &str) -> Frame {
+    fn frame(&self, focused: bool, composing: &str, note: Option<&str>) -> Frame {
         let term = self.engine.lock();
         let content = term.renderable_content();
         let offset = content.display_offset as i32;
@@ -166,6 +169,7 @@ impl Open {
             cells: Vec::with_capacity(self.size.columns * self.size.rows),
             cursor: None,
             composing: composing.to_owned(),
+            note: note.map(str::to_owned),
         };
         for item in content.display_iter {
             let (cell, flags) = (item.cell, item.cell.flags);
@@ -247,6 +251,12 @@ impl App {
         if let Some(text) = text.filter(|t| !t.is_empty()) {
             self.clipboard.set(text);
         }
+    }
+
+    /// Show a short message in the corner of the window.
+    fn show_note(&mut self, note: String, time: Duration) {
+        self.note = Some((note, Instant::now() + time));
+        self.dirty = true;
     }
 
     fn type_text(&mut self, bytes: Vec<u8>) {
@@ -397,7 +407,7 @@ impl App {
         self.drawn = Instant::now();
         let area = open.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(area.width), NonZeroU32::new(area.height)) else { return };
-        let frame = open.frame(self.focused, &self.composing);
+        let frame = open.frame(self.focused, &self.composing, self.note.as_ref().map(|n| n.0.as_str()));
         if let Some((col, row, _)) = frame.cursor {
             let pad = padding(&open.window) as u32;
             let at = PhysicalPosition::new(pad + col as u32 * open.metrics.cell_width, pad + row as u32 * open.metrics.cell_height);
@@ -455,6 +465,12 @@ impl ApplicationHandler<Event> for App {
                 open.window.set_title(&title);
             }
             Event::ResetTitle => open.window.set_title("mterm"),
+            // The note is there so that a program cannot do this without you noticing.
+            Event::ClipboardStore(ClipboardType::Clipboard, text) if self.focused && !text.is_empty() => {
+                let count = text.chars().count();
+                self.clipboard.set(text);
+                self.show_note(format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), Duration::from_secs(2));
+            }
             Event::Exit | Event::ChildExit(_) => events.exit(),
             _ => {}
         }
@@ -496,13 +512,15 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let next = self.drawn + FRAME_TIME;
+        self.dirty |= self.note.take_if(|note| Instant::now() >= note.1).is_some();
+        let idle = self.note.as_ref().map_or(ControlFlow::Wait, |note| ControlFlow::WaitUntil(note.1));
         if !self.dirty {
-            events.set_control_flow(ControlFlow::Wait);
+            events.set_control_flow(idle);
         } else if Instant::now() >= next {
             if let Some(open) = &self.open {
                 open.window.request_redraw();
             }
-            events.set_control_flow(ControlFlow::Wait);
+            events.set_control_flow(idle);
         } else {
             events.set_control_flow(ControlFlow::WaitUntil(next));
         }

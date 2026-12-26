@@ -41,6 +41,8 @@ pub struct Frame {
     pub cursor: Option<(usize, usize, CursorShape)>, // column, row, shape
     /// Text still being composed by the keyboard's input method.
     pub composing: String,
+    /// A short message from mterm itself, shown in the top right corner.
+    pub note: Option<String>,
 }
 
 pub struct Canvas<'a> {
@@ -210,6 +212,14 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, paddin
             painter.run(&frame.composing, x_of(col), baseline, burmese_size, (1.0, 1.0), look);
             painter.lines(x_of(col), baseline, width, look);
         }
+    }
+
+    if let Some(note) = &frame.note {
+        let look = Look { colour: settings::BACKGROUND, ..Look::default() };
+        let width = text.shape(note, false).width * size + cw * 2.0;
+        let x = canvas.width as f32 - padding - width;
+        canvas.fill(x, padding, width, ch, settings::NOTE);
+        Painter { canvas, text, size }.run(note, x + cw, padding + m.baseline, size, (1.0, 1.0), look);
     }
 }
 

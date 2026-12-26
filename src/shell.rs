@@ -54,8 +54,9 @@ fn saved_shell() -> Option<String> {
 pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(Engine, Notifier)> {
     let config = Config {
         scrolling_history: settings::SCROLLBACK,
-        // Programs, including ones on servers you connect to, may not touch the clipboard.
-        osc52: Osc52::Disabled,
+        // Programs, including ones on servers you connect to, may put text on the clipboard but
+        // not read it. `App::user_event` allows this only while the window is focused.
+        osc52: Osc52::OnlyCopy,
         kitty_keyboard: true,
         ..Config::default()
     };

@@ -21,6 +21,8 @@ pub const BACKGROUND: u32 = 0x282c34;
 pub const FOREGROUND: u32 = 0xffffff;
 pub const CURSOR: u32 = 0xffffff;
 pub const SELECTION: u32 = 0x4b5263;
+/// Behind short messages from mterm, such as "Copied 12 characters".
+pub const NOTE: u32 = 0xf0c674;
 /// Black, red, green, yellow, blue, magenta, cyan, white, then the bright ones.
 pub const PALETTE: [u32; 16] = [
     0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6, //

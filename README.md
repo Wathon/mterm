@@ -49,8 +49,9 @@ drawing), `winit` and `softbuffer` (the window).
 
 - All of this project's own code is safe Rust, except one line in
   `clipboard.rs`. The libraries contain some unsafe code of their own.
-- Programs in the terminal, including ones on servers you connect to, cannot
-  read or change your clipboard.
+- Programs in the terminal, including ones on servers you connect to, can put
+  text on your clipboard, but only while the window is focused, and mterm shows a
+  note each time. They cannot ask mterm what is on it.
 - Hidden control characters are removed from pasted text, so a paste cannot
   press keys or run a command by itself in shells that support safe pasting
   (zsh and bash do).
