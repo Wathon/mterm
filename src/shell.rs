@@ -66,6 +66,8 @@ pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(
         ("TERM".to_owned(), "xterm-256color".to_owned()),
         ("COLORTERM".to_owned(), "truecolor".to_owned()),
         ("TERM_PROGRAM".to_owned(), "mterm".to_owned()),
+        // The engine can hold back half-drawn screens, but Claude Code does not detect that here.
+        ("CLAUDE_CODE_FORCE_SYNC_OUTPUT".to_owned(), "1".to_owned()),
     ]);
     let language = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|k| env::var(k).ok().filter(|v| !v.is_empty()));
     if !language.is_some_and(|l| l.to_lowercase().replace('-', "").contains("utf8")) {
