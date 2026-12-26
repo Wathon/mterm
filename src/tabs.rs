@@ -240,6 +240,11 @@ impl Tabs {
         self.tabs.get(tab).map_or(Vec::new(), |tab| tab.panes.all())
     }
 
+    /// The tab that a pane is in.
+    pub fn tab_of(&self, id: Id) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.panes.all().contains(&id))
+    }
+
     /// Open a tab after the others and show it.
     pub fn add(&mut self, id: Id) {
         self.tabs.push(Tab::new(id));
@@ -264,9 +269,11 @@ impl Tabs {
         self.select(new);
     }
 
-    /// Give a pane of this tab the keyboard.
+    /// Give a pane the keyboard, and show its tab.
     pub fn select(&mut self, id: Id) {
-        let tab = &mut self.tabs[self.shown];
+        let Some(at) = self.tab_of(id) else { return };
+        self.shown = at;
+        let tab = &mut self.tabs[at];
         tab.covering &= tab.active == id;
         tab.active = id;
     }
@@ -298,7 +305,7 @@ impl Tabs {
 
     /// Take a pane away, and its tab if nothing else is in there. The very last pane stays.
     pub fn remove(&mut self, id: Id) {
-        let Some(at) = self.tabs.iter().position(|tab| tab.panes.all().contains(&id)) else { return };
+        let Some(at) = self.tab_of(id) else { return };
         let tab = &mut self.tabs[at];
         if let Some(nearest) = tab.panes.remove(id) {
             if tab.active == id {

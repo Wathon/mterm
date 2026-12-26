@@ -3,10 +3,12 @@
 use std::borrow::Cow;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use alacritty_terminal::event::{Notify, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{Msg, Notifier};
 use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{TermMode, viewport_to_point};
@@ -15,6 +17,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape as EngineCursor, NamedCol
 use crate::screen::{Cell, CursorShape, Frame, Look, mix};
 use crate::settings;
 use crate::shell::{self, Engine, Listener, Size};
+use crate::status::Status;
 use crate::text::Metrics;
 
 pub struct Pane {
@@ -25,6 +28,8 @@ pub struct Pane {
     pub size: Size,
     /// What the shell, or a program in it, calls itself.
     pub title: Option<String>,
+    /// What the programs in here say about their work.
+    pub status: Arc<FairMutex<Status>>,
 }
 
 pub fn window_size(size: Size, m: &Metrics) -> WindowSize {
@@ -74,8 +79,9 @@ fn colour(c: Color, set: &Colors) -> u32 {
 
 impl Pane {
     pub fn start(listener: Listener, size: Size, m: &Metrics, folder: Option<PathBuf>) -> io::Result<Self> {
-        let (engine, shell, shell_id) = shell::start(listener, size, window_size(size, m), folder)?;
-        Ok(Pane { engine, shell, shell_id, size, title: None })
+        let status = Arc::new(FairMutex::new(Status::default()));
+        let (engine, shell, shell_id) = shell::start(listener, size, window_size(size, m), folder, Arc::clone(&status))?;
+        Ok(Pane { engine, shell, shell_id, size, title: None, status })
     }
 
     /// End the shell. The programs in it end too, as when a window closes.
@@ -99,13 +105,21 @@ impl Pane {
 
     /// The name for its tab: the title, or else the folder it is in.
     pub fn name(&self) -> String {
-        let folder = || {
-            let folder = shell::folder(self.shell_id)?;
-            let home = std::env::home_dir().is_some_and(|home| home == folder);
-            let last = folder.file_name().unwrap_or(folder.as_os_str());
-            Some(if home { "~".to_owned() } else { last.to_string_lossy().into_owned() })
-        };
-        self.title.clone().or_else(folder).unwrap_or_else(|| "mterm".to_owned())
+        self.title.clone().or_else(|| self.folder()).unwrap_or_else(|| "mterm".to_owned())
+    }
+
+    /// The last part of the folder it is in.
+    pub fn folder(&self) -> Option<String> {
+        let folder = shell::folder(self.shell_id)?;
+        let home = std::env::home_dir().is_some_and(|home| home == folder);
+        let last = folder.file_name().unwrap_or(folder.as_os_str());
+        Some(if home { "~".to_owned() } else { last.to_string_lossy().into_owned() })
+    }
+
+    /// Forget what programs said that have ended since. The answer is whether there were any.
+    pub fn forget_programs(&self) -> bool {
+        let mut status = self.status.lock();
+        !status.is_empty() && status.check(shell::front(self.shell_id))
     }
 
     /// A colour that a program asks about.

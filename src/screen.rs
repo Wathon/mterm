@@ -251,17 +251,38 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, corner
     }
 }
 
-/// Draw the name of a tab. The tab you see has the colour of the panes below it.
-pub fn draw_tab(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, padding: f32, name: &str, shown: bool) {
+/// What a tab says: its name, and what a program in it says about its work.
+pub struct Label {
+    pub name: String,
+    /// A word, and its colour.
+    pub status: Option<(String, u32)>,
+}
+
+/// Draw the label of a tab. The tab you see has the colour of the panes below it.
+pub fn draw_tab(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, padding: f32, label: &Label, shown: bool) {
     let (width, height, cw) = (canvas.area.width as f32, canvas.area.height as f32, m.cell_width as f32);
     canvas.clear(if shown { settings::BACKGROUND } else { settings::TABS });
     if canvas.area.x > 0 {
         canvas.fill(0.0, 0.0, 1.0, height, settings::LINE);
     }
     let colour = if shown { settings::FOREGROUND } else { mix(settings::FOREGROUND, settings::BACKGROUND, settings::FADE) };
-    let cells = name_cells(name, ((width - padding * 2.0) / cw) as usize, colour);
+    let cells = label_cells(label, ((width - padding * 2.0) / cw) as usize, colour);
     let corner = ((width - cells.len() as f32 * cw) / 2.0, (height - m.cell_height as f32) / 2.0);
     draw(canvas, text, m, size, (corner.0.round(), corner.1.round()), &Frame { columns: cells.len(), cells, ..Frame::default() });
+}
+
+/// After the name comes a dot and then the word. In a narrow tab the word goes first, and then
+/// the end of the name. The dot always stays.
+fn label_cells(label: &Label, room: usize, colour: u32) -> Vec<Cell> {
+    let Some((word, status)) = &label.status else { return name_cells(&label.name, room, colour) };
+    // The dot is wider than a cell, so it also needs the blank after it.
+    let mut end = name_cells(&format!(" ●  {word}"), usize::MAX, *status);
+    if name_cells(&label.name, usize::MAX, colour).len() + end.len() > room {
+        end.truncate(3);
+    }
+    let mut cells = name_cells(&label.name, room.saturating_sub(end.len()), colour);
+    cells.extend(end);
+    cells
 }
 
 /// Put a name into cells, as the terminal engine does with text. A long one ends in "…".
@@ -363,6 +384,23 @@ mod tests {
         assert_eq!(name("a中文", 4), "a|中| |…");
         assert_eq!(name("中文字", 4), "中| |…", "half a letter is not left over");
         assert_eq!(name("zsh", 0), "…");
+    }
+
+    #[test]
+    fn the_dot_in_a_tab_always_stays() {
+        let label = |name: &str, room| {
+            let label = Label { name: name.into(), status: Some(("waiting".into(), 5)) };
+            let cells = label_cells(&label, room, 1);
+            assert!(cells.len() <= room.max(4), "{name}");
+            let dot = cells.iter().position(|c| c.letter == '●').unwrap();
+            assert!(cells[0].look.colour == 1 && cells[dot..].iter().all(|c| c.look.colour == 5));
+            cells.iter().map(|c| c.letter).collect::<String>()
+        };
+        assert_eq!(label("2 zsh", 16), "2 zsh ●  waiting");
+        assert_eq!(label("2 zsh", 15), "2 zsh ● ");
+        assert_eq!(label("2 zsh", 8), "2 zsh ● ");
+        assert_eq!(label("2 zsh", 7), "2 z… ● ");
+        assert_eq!(label("2 zsh", 0), "… ● ");
     }
 
     #[test]

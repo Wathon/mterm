@@ -1,13 +1,15 @@
 //! A terminal that draws Burmese properly and keeps columns lined up.
-#![deny(unsafe_code)] // one exception, in clipboard.rs
+#![deny(unsafe_code)] // two exceptions, in clipboard.rs and shell.rs
 
 mod burmese;
 mod clipboard;
 mod keys;
+mod notify;
 mod pane;
 mod screen;
 mod settings;
 mod shell;
+mod status;
 mod tabs;
 mod text;
 
@@ -33,9 +35,11 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::clipboard::Clipboard;
 use crate::keys::{Action, Press, Shortcut};
+use crate::notify::{Notice, Reply};
 use crate::pane::Pane;
-use crate::screen::Canvas;
+use crate::screen::{Canvas, Label};
 use crate::shell::{Listener, Size};
+use crate::status::{State, visible};
 use crate::tabs::{Area, Direction, Id, Tabs};
 use crate::text::{Metrics, Text};
 
@@ -43,9 +47,28 @@ use crate::text::{Metrics, Text};
 const FRAME_TIME: Duration = Duration::from_millis(8);
 /// How long the warning about closing stays, and how long you have to close again.
 const CLOSE_AGAIN: Duration = Duration::from_secs(5);
+/// Wait this long before telling you that a program needs you. It may go on by itself. And if it
+/// happens in front of you, you need about as long to see it.
+const SETTLE: Duration = Duration::from_secs(1);
+/// Tell you such things at most this often, however fast a program changes its mind.
+const TELL_AGAIN: Duration = Duration::from_secs(5);
+/// When a program may have ended, look this much later. A shell is also in front for a moment
+/// between two commands.
+const LOOK_LATER: Duration = Duration::from_millis(250);
+
+/// What other threads tell the main loop.
+enum Signal {
+    /// Something happened in the terminal engine of a pane.
+    Engine(Id, Event),
+    /// The programs in a pane said something new about their work.
+    Status(Id),
+    Desktop(Reply),
+}
 
 struct Open {
     window: Rc<Window>,
+    /// What the window is called now.
+    title: String,
     surface: softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>,
     /// The window in pixels.
     size: PhysicalSize<u32>,
@@ -68,10 +91,14 @@ enum Grip {
 
 struct App {
     /// How the shells reach us.
-    proxy: EventLoopProxy<(Id, Event)>,
+    proxy: EventLoopProxy<Signal>,
     text: Text,
     open: Option<Open>,
     clipboard: Clipboard,
+    /// What a program wants to put on the clipboard.
+    copied: Option<String>,
+    /// When something that a program wanted last went to the desktop.
+    told_desktop: Instant,
     mods: ModifiersState,
     /// Keys that were already down when the window got the keyboard. X11 can report them as new,
     /// and then one long Ctrl+Shift+W would close window after window.
@@ -88,12 +115,19 @@ struct App {
     wheel: f64,
     composing: String,
     focused: bool,
+    /// When the window last got the keyboard, or lost it.
+    focus_changed: Instant,
     /// The pane whose program was last told that it has the keyboard.
     told: Option<Id>,
     /// A short message for the user, and when to take it away.
     note: Option<(String, Instant)>,
     /// When the user was last warned that closing these panes would stop a program.
     warned: Option<(Vec<Id>, Instant)>,
+    notice: Notice,
+    /// When you were last told that a program needs you.
+    told_news: Option<Instant>,
+    /// When to look for programs that ended without saying so.
+    look_at: Option<Instant>,
     dirty: bool,
     drawn: Instant,
 }
@@ -106,6 +140,8 @@ fn main() {
         text,
         open: None,
         clipboard: Clipboard::None,
+        copied: None,
+        told_desktop: Instant::now(),
         mods: ModifiersState::empty(),
         held_before: Vec::new(),
         heard_keys: false,
@@ -118,9 +154,13 @@ fn main() {
         wheel: 0.0,
         composing: String::new(),
         focused: false,
+        focus_changed: Instant::now(),
         told: None,
         note: None,
         warned: None,
+        notice: Notice::new(events.create_proxy()),
+        told_news: None,
+        look_at: None,
         dirty: true,
         drawn: Instant::now(),
     };
@@ -178,6 +218,41 @@ impl Open {
     fn active(&self) -> &Pane {
         &self.panes[&self.tabs.active()]
     }
+
+    /// What the programs in a tab say about their work: the most urgent word, and its colour.
+    fn status(&self, tab: usize) -> Option<(String, u32)> {
+        let panes = self.tabs.panes_in(tab).into_iter().filter_map(|id| self.panes.get(&id));
+        let records = panes.filter_map(|pane| pane.status.lock().urgent().cloned());
+        let record = records.max_by_key(|record| record.state)?;
+        let colour = match record.state {
+            State::Idle => return None,
+            State::Working => settings::WORKING,
+            State::Done => settings::DONE,
+            State::Error => settings::ERROR,
+            State::Waiting => settings::WAITING,
+        };
+        Some((record.word(), colour))
+    }
+
+    /// The window is named after the active pane. With one tab, this is also the only place that
+    /// says what a program is doing.
+    fn wanted_title(&self) -> String {
+        let title = self.active().title.as_deref().unwrap_or("mterm");
+        self.status(self.tabs.shown()).map_or_else(|| title.to_owned(), |(word, _)| format!("{word}: {title}"))
+    }
+
+    /// What to tell you about a program that needs you: one line, and what else there is to know.
+    fn news(&self, id: Id) -> Option<(String, String)> {
+        let pane = self.panes.get(&id)?;
+        let status = pane.status.lock();
+        let record = status.urgent()?;
+        let name: String = status.program(record).unwrap_or_else(|| visible(&pane.name())).chars().take(40).collect();
+        // First say where it is, so that a program cannot pretend to be one in another tab.
+        let tab = self.tabs.tab_of(id).filter(|_| self.tabs.count() > 1).map(|tab| format!("Tab {}", tab + 1));
+        let place = tab.into_iter().chain(pane.folder().map(|folder| visible(&folder))).collect::<Vec<_>>().join(" · ");
+        let text = Some(place).filter(|place| !place.is_empty()).into_iter().chain(record.details()).collect::<Vec<_>>().join(": ");
+        Some((format!("{name} {}", record.sentence()), text))
+    }
 }
 
 impl App {
@@ -186,6 +261,7 @@ impl App {
         if let Some(text) = self.clipboard.get() {
             pane.engine.lock().scroll_display(Scroll::Bottom);
             pane.send(keys::clean_paste(&text, pane.mode().contains(TermMode::BRACKETED_PASTE)));
+            pane.status.lock().seen();
         }
     }
 
@@ -207,7 +283,6 @@ impl App {
     fn arrange(&mut self) {
         let Some(open) = &mut self.open else { return };
         open.fit(false);
-        open.window.set_title(open.active().title.as_deref().unwrap_or("mterm"));
         let now = self.focused.then_some(open.tabs.active());
         if now != self.told {
             for (id, code) in [(self.told, "\x1b[O"), (now, "\x1b[I")] {
@@ -292,6 +367,106 @@ impl App {
         }
         pane.send(bytes);
         self.dirty = true;
+        if pane.status.lock().seen() {
+            self.arrange();
+        }
+    }
+
+    /// Forget what programs said that have ended since, if it is time to look for them.
+    fn forget_programs(&mut self) {
+        if self.look_at.take_if(|at| Instant::now() >= *at).is_none() {
+            return;
+        }
+        let Some(open) = &self.open else { return };
+        if open.panes.values().filter(|pane| pane.forget_programs()).count() > 0 {
+            self.arrange();
+        }
+    }
+
+    /// Pass on what programs want from the desktop: a title for the window, and text for the
+    /// clipboard. They can ask much faster than a desktop can follow, and then it would end mterm.
+    /// The answer is when to look again.
+    fn tell_desktop(&mut self) -> Option<Instant> {
+        let open = self.open.as_mut()?;
+        let title = open.wanted_title();
+        if title == open.title && self.copied.is_none() {
+            return None;
+        }
+        let next = self.told_desktop + FRAME_TIME;
+        if Instant::now() < next {
+            return Some(next);
+        }
+        self.told_desktop = Instant::now();
+        if title != open.title {
+            open.window.set_title(&title);
+            open.title = title;
+        }
+        if let Some(text) = self.copied.take() {
+            let count = text.chars().count();
+            self.clipboard.set(text);
+            self.show_note(format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), Duration::from_secs(2));
+        }
+        None
+    }
+
+    /// Tell you about programs that need you: with a note while you use this window, or else with
+    /// a notification. The answer is when to look again.
+    fn tell_news(&mut self) -> Option<Instant> {
+        let open = self.open.as_ref()?;
+        let now = Instant::now();
+        let in_view: Vec<Id> = if self.focused { open.tabs.places(open.room()).iter().map(|place| place.0).collect() } else { Vec::new() };
+        let (mut news, mut later) = (Vec::new(), None);
+        let sooner = |at: Instant, later: Option<Instant>| Some(later.map_or(at, |later| later.min(at)));
+        for (id, pane) in &open.panes {
+            let mut status = pane.status.lock();
+            let Some(since) = status.news else { continue };
+            let urgent = status.urgent().filter(|record| record.needs_you()).map(|record| record.state);
+            let in_view = in_view.contains(id);
+            if urgent.is_none() || in_view && now >= since + SETTLE {
+                status.news = None;
+            } else if in_view {
+                later = sooner(since + SETTLE, later);
+            } else {
+                news.push((urgent, since, *id));
+            }
+        }
+        let old = self.notice.pane().filter(|id| !news.iter().any(|news| news.2 == *id));
+        if old.is_some() {
+            // Give a click the time to arrive.
+            let click = self.focus_changed + notify::CLICK;
+            if self.focused && now < click {
+                return sooner(click, later);
+            }
+            self.notice.remove();
+        }
+        let Some((_, since, id)) = news.into_iter().max() else { return later };
+        let (title, text) = open.news(id)?;
+        if self.notice.shows(id, &title, &text) {
+            return later;
+        }
+        let due = self.told_news.map_or(since + SETTLE, |told| (since + SETTLE).max(told + TELL_AGAIN));
+        if now < due {
+            return sooner(due, later);
+        }
+        self.told_news = Some(now);
+        if self.focused {
+            open.panes[&id].status.lock().news = None;
+            let tab = open.tabs.tab_of(id).map_or(0, |tab| tab + 1);
+            self.show_note(format!("{title} in tab {tab}"), TELL_AGAIN);
+        } else {
+            self.notice.show(id, title, text);
+        }
+        // There may be more to tell.
+        sooner(now + TELL_AGAIN, later)
+    }
+
+    /// After a click on the notification, show the pane it was about.
+    fn follow_click(&mut self) {
+        let came_back = self.focused && self.focus_changed.elapsed() < notify::CLICK;
+        let (Some(open), Some(id), true) = (&mut self.open, self.notice.just_closed(), came_back) else { return };
+        open.tabs.select(id);
+        self.notice.remove();
+        self.arrange();
     }
 
     /// Change the size of the text. The window stays as it is, so the columns change.
@@ -559,7 +734,13 @@ impl App {
             frames.push((area, frame));
         }
         let edges = if open.tabs.covering() { room.outline().to_vec() } else { open.tabs.lines(room).into_iter().map(|line| line.0).collect() };
-        let tabs: Vec<(Area, Id)> = open.tabs.name_places(names).into_iter().zip(open.tabs.names()).collect();
+        let mut labels = Vec::new();
+        if names.height > 0 {
+            for (tab, (area, id)) in open.tabs.name_places(names).into_iter().zip(open.tabs.names()).enumerate() {
+                let name = format!("{} {}", tab + 1, open.panes[&id].name());
+                labels.push((area, Label { name, status: open.status(tab) }));
+            }
+        }
 
         if open.surface.resize(w, h).is_err() {
             return;
@@ -575,12 +756,9 @@ impl App {
             canvas.area = edge;
             canvas.clear(settings::LINE);
         }
-        if names.height > 0 {
-            for (number, (area, id)) in tabs.into_iter().enumerate() {
-                canvas.area = area;
-                let name = format!("{} {}", number + 1, open.panes[&id].name());
-                screen::draw_tab(&mut canvas, &mut self.text, &open.metrics, size, pad, &name, number == open.tabs.shown());
-            }
+        for (tab, (area, label)) in labels.iter().enumerate() {
+            canvas.area = *area;
+            screen::draw_tab(&mut canvas, &mut self.text, &open.metrics, size, pad, label, tab == open.tabs.shown());
         }
         if let Some((note, _)) = &self.note {
             canvas.area = room;
@@ -603,7 +781,7 @@ impl App {
         self.clipboard = Clipboard::new(&window);
         let metrics = self.text.metrics(settings::FONT_SIZE * window.scale_factor() as f32);
         let (size, text_size) = (window.inner_size(), settings::FONT_SIZE);
-        let mut open = Open { window, surface, size, metrics, text_size, tabs: Tabs::new(0), panes: BTreeMap::new(), opened: 1 };
+        let mut open = Open { window, title: "mterm".into(), surface, size, metrics, text_size, tabs: Tabs::new(0), panes: BTreeMap::new(), opened: 1 };
         let listener = Listener { pane: 0, to: self.proxy.clone() };
         let pane = Pane::start(listener, open.grid(open.room()), &open.metrics, None).map_err(|e| format!("Could not start your shell: {e}"))?;
         open.panes.insert(0, pane);
@@ -612,7 +790,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler<(Id, Event)> for App {
+impl ApplicationHandler<Signal> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.open.is_none() {
             if let Err(e) = self.open_window(events) {
@@ -621,12 +799,31 @@ impl ApplicationHandler<(Id, Event)> for App {
         }
     }
 
-    fn user_event(&mut self, events: &ActiveEventLoop, (id, event): (Id, Event)) {
+    fn user_event(&mut self, events: &ActiveEventLoop, signal: Signal) {
         let Some(open) = &mut self.open else { return };
+        let (id, event) = match signal {
+            Signal::Engine(id, event) => (id, event),
+            Signal::Status(id) => {
+                if let Some(pane) = open.panes.get(&id) {
+                    pane.status.lock().changed = false;
+                    self.arrange();
+                }
+                return;
+            }
+            Signal::Desktop(reply) => {
+                self.notice.hear(reply);
+                return self.follow_click();
+            }
+        };
         // A pane that was just closed can still have something to say.
         let Some(pane) = open.panes.get_mut(&id) else { return };
         match event {
-            Event::Wakeup => self.dirty |= open.tabs.places(Area::default()).iter().any(|place| place.0 == id),
+            Event::Wakeup => {
+                self.dirty |= open.tabs.places(Area::default()).iter().any(|place| place.0 == id);
+                if self.look_at.is_none() && !pane.status.lock().is_empty() {
+                    self.look_at = Some(Instant::now() + LOOK_LATER);
+                }
+            }
             Event::PtyWrite(text) => pane.send(text.into_bytes()),
             Event::ColorRequest(i, reply) => pane.send(reply(pane.colour(i)).into_bytes()),
             Event::TextAreaSizeRequest(reply) => pane.send(reply(pane::window_size(pane.size, &open.metrics)).into_bytes()),
@@ -642,9 +839,7 @@ impl ApplicationHandler<(Id, Event)> for App {
             // Only where you are typing, and with a note, so that a program cannot do this
             // without you noticing.
             Event::ClipboardStore(ClipboardType::Clipboard, text) if self.focused && id == open.tabs.active() && !text.is_empty() => {
-                let count = text.chars().count();
-                self.clipboard.set(text);
-                self.show_note(format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), Duration::from_secs(2));
+                self.copied = Some(text);
             }
             Event::Exit | Event::ChildExit(_) => self.remove(&[id], events),
             _ => {}
@@ -663,6 +858,12 @@ impl ApplicationHandler<(Id, Event)> for App {
             }
             WindowEvent::Focused(on) => {
                 self.focused = on;
+                self.focus_changed = Instant::now();
+                if let Some(open) = self.open.as_ref().filter(|_| on) {
+                    // The tabs show you what is new.
+                    open.panes.values().for_each(|pane| pane.status.lock().news = None);
+                }
+                self.follow_click();
                 self.held_before.clear();
                 self.heard_keys = false;
                 self.arrange();
@@ -704,7 +905,9 @@ impl ApplicationHandler<(Id, Event)> for App {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let next = self.drawn + FRAME_TIME;
         self.dirty |= self.note.take_if(|note| Instant::now() >= note.1).is_some();
-        let idle = self.note.as_ref().map_or(ControlFlow::Wait, |note| ControlFlow::WaitUntil(note.1));
+        self.forget_programs();
+        let later = [self.tell_desktop(), self.tell_news(), self.look_at, self.note.as_ref().map(|note| note.1)];
+        let idle = later.into_iter().flatten().min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         if !self.dirty {
             events.set_control_flow(idle);
         } else if Instant::now() >= next {
@@ -719,6 +922,7 @@ impl ApplicationHandler<(Id, Event)> for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.clipboard = Clipboard::None;
+        self.notice.remove();
         if let Some(open) = &self.open {
             open.panes.values().for_each(Pane::stop);
         }

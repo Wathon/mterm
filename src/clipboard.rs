@@ -35,8 +35,8 @@ impl Clipboard {
     }
 }
 
-/// The only unsafe code in this project: it hands the window's own Wayland
-/// connection to the clipboard library.
+/// One of the two places with unsafe code in this project. This one hands the
+/// window's own Wayland connection to the clipboard library.
 #[allow(unsafe_code)]
 fn wayland(display: *mut std::ffi::c_void) -> smithay_clipboard::Clipboard {
     // SAFETY: the pointer comes from winit and stays valid while its event loop

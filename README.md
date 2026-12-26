@@ -89,6 +89,35 @@ GNOME also moves windows with Win and the arrows, so scrolling uses Ctrl+Shift.
 Ctrl+Shift+- is left alone because it means "undo" in Claude Code and in shells.
 Programs that fill the screen, such as vim, get the scrolling keys themselves.
 
+## When an agent needs you
+
+Claude Code and some other coding agents say what they are doing. mterm shows it in
+the tab, or in front of the window's title if there is only one tab:
+
+| Word | Colour | Meaning |
+|---|---|---|
+| working | orange | Busy, sometimes with a percentage |
+| waiting | blue | It needs your approval, an answer or a login |
+| done | green | Finished. Goes away when you type in that pane |
+| error | red | Stopped. Goes away when you type in that pane |
+
+If a tab has several panes, it shows the most urgent one.
+
+When an agent is waiting, done or has stopped, and you cannot see its pane, mterm also
+tells you: with a short note if you are in another tab, and with a desktop notification
+if you are in another program. Click the notification to go to that tab. To turn
+notifications off, open GNOME's settings, then Notifications, then mterm.
+
+Agents need no setup for this. Claude Code can do it since version 2.1.295, also on
+servers you connect to with `ssh`, but not inside `tmux`. Scripts can use it too:
+
+```bash
+status() { printf '\033]7501;state=%s\007' "$1"; }
+status working; make; status done
+```
+
+This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status).
+
 ## How it works
 
 | File | What it does |
@@ -101,7 +130,9 @@ Programs that fill the screen, such as vim, get the scrolling keys themselves.
 | `src/pane.rs` | One pane: a shell and what it shows |
 | `src/keys.rs` | The shortcuts. Turns other keys into bytes, and cleans pasted text |
 | `src/clipboard.rs` | Copy and paste on Wayland and X11 |
-| `src/shell.rs` | Starts the shell |
+| `src/shell.rs` | Starts the shell, and listens to what programs in it print |
+| `src/status.rs` | Understands what programs say about their work |
+| `src/notify.rs` | Shows notifications on the desktop |
 | `src/main.rs` | The window, mouse and events |
 | `install.sh` | Installs mterm and adds it to the app menu |
 | `gnome-keys.sh` | Gives mterm the Win keys that GNOME uses |
@@ -112,11 +143,16 @@ drawing), `winit` and `softbuffer` (the window).
 
 ## Security
 
-- All of this project's own code is safe Rust, except one line in
-  `clipboard.rs`. The libraries contain some unsafe code of their own.
+- All of this project's own code is safe Rust, except in two small places: one in
+  `clipboard.rs`, and one in `shell.rs` that lets mterm hear what agents say. The
+  libraries contain some unsafe code of their own.
 - Programs in the terminal, including ones on servers you connect to, can put
   text on your clipboard, but only from the pane you are typing in, and mterm shows
   a note each time. They cannot ask mterm what is on it.
+- Any program can say that it is an agent that waits for you, and choose its name and
+  words. So the text of a notification starts with the folder it comes from, and with
+  the tab if there are several. A window shows at most one every 5 seconds, without
+  hidden characters, links or formatting.
 - Hidden control characters are removed from pasted text, so a paste cannot
   press keys or run a command by itself in shells that support safe pasting
   (zsh and bash do).
@@ -139,8 +175,11 @@ that is no longer maintained.
 - Long phrases are squeezed to roughly 80-85% width, and short ones may be
   widened by up to 15% (`MAX_STRETCH`).
 - No search or clickable links yet.
+- If several mterm windows are open, a click on a notification brings the one you used
+  last to the front. That may be a different one.
 - Drawing uses the processor, not the graphics card.
 - Programs that count Burmese differently from Linux will put the cursor in the
   wrong place.
 
-`cargo test` checks the fitting, keyboard, paste, tab and pane rules.
+`cargo test` checks the fitting, keyboard, paste, tab, pane, status and notification
+rules.

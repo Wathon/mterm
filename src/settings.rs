@@ -25,6 +25,11 @@ pub const SELECTION: u32 = 0x4b5263;
 pub const TABS: u32 = 0x1d2026;
 /// Between panes, and between tabs.
 pub const LINE: u32 = 0x4b5263;
+/// In the tabs, for what programs say about their work.
+pub const WORKING: u32 = 0xde935f;
+pub const DONE: u32 = 0xb5bd68;
+pub const ERROR: u32 = 0xe06c75;
+pub const WAITING: u32 = 0x61afef;
 /// How much text fades in the panes you are not typing in, from 0 to 255.
 pub const FADE: u32 = 90;
 /// Behind short messages from mterm, such as "Copied 12 characters".

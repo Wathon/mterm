@@ -29,6 +29,7 @@ Categories=System;TerminalEmulator;
 Exec="$program"
 TryExec=$program
 Icon=mterm
+X-GNOME-UsesNotifications=true
 END
 
 echo "mterm is in your app menu."
