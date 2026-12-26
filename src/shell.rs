@@ -56,6 +56,7 @@ pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(
         scrolling_history: settings::SCROLLBACK,
         // Programs, including ones on servers you connect to, may not touch the clipboard.
         osc52: Osc52::Disabled,
+        kitty_keyboard: true,
         ..Config::default()
     };
     let engine = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));

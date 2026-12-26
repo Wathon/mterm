@@ -1,6 +1,25 @@
 //! Turns key presses into the bytes a shell expects.
 
+use alacritty_terminal::term::TermMode;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Press,
+    Repeat,
+    Release,
+}
+
+/// Something that happened to a key.
+pub struct Press<'a> {
+    pub key: &'a Key,
+    /// The same key without Shift, such as `1` for `!`.
+    pub unshifted: Key,
+    pub physical: PhysicalKey,
+    pub text: Option<&'a str>,
+    pub mods: ModifiersState,
+    pub action: Action,
+}
 
 /// The English letter printed on a key, whatever layout is active. Without this
 /// Ctrl+C would stop working while a Burmese keyboard layout is selected.
@@ -10,6 +29,11 @@ pub fn latin(key: &Key, physical: PhysicalKey) -> Option<char> {
             return Some(c.to_ascii_lowercase());
         }
     }
+    english_key(physical)
+}
+
+/// What a key types on an English keyboard.
+fn english_key(physical: PhysicalKey) -> Option<char> {
     let PhysicalKey::Code(code) = physical else { return None };
     use KeyCode::*;
     Some(match code {
@@ -17,12 +41,122 @@ pub fn latin(key: &Key, physical: PhysicalKey) -> Option<char> {
         KeyH => 'h', KeyI => 'i', KeyJ => 'j', KeyK => 'k', KeyL => 'l', KeyM => 'm', KeyN => 'n',
         KeyO => 'o', KeyP => 'p', KeyQ => 'q', KeyR => 'r', KeyS => 's', KeyT => 't', KeyU => 'u',
         KeyV => 'v', KeyW => 'w', KeyX => 'x', KeyY => 'y', KeyZ => 'z',
+        Digit0 => '0', Digit1 => '1', Digit2 => '2', Digit3 => '3', Digit4 => '4',
+        Digit5 => '5', Digit6 => '6', Digit7 => '7', Digit8 => '8', Digit9 => '9',
         BracketLeft => '[', BracketRight => ']', Backslash => '\\', Slash => '/', Minus => '-',
+        Equal => '=', Comma => ',', Period => '.', Semicolon => ';', Quote => '\'', Backquote => '`',
         _ => return None,
     })
 }
 
-pub fn encode(key: &Key, physical: PhysicalKey, text: Option<&str>, mods: ModifiersState, app_cursor: bool) -> Option<Vec<u8>> {
+/// The number and last letter that name a key in an escape code.
+fn code_name(key: &NamedKey) -> Option<(u8, char)> {
+    Some(match key {
+        NamedKey::ArrowUp => (1, 'A'),
+        NamedKey::ArrowDown => (1, 'B'),
+        NamedKey::ArrowRight => (1, 'C'),
+        NamedKey::ArrowLeft => (1, 'D'),
+        NamedKey::Home => (1, 'H'),
+        NamedKey::End => (1, 'F'),
+        NamedKey::Insert => (2, '~'),
+        NamedKey::Delete => (3, '~'),
+        NamedKey::PageUp => (5, '~'),
+        NamedKey::PageDown => (6, '~'),
+        NamedKey::F1 => (1, 'P'),
+        NamedKey::F2 => (1, 'Q'),
+        NamedKey::F3 => (13, '~'),
+        NamedKey::F4 => (1, 'S'),
+        NamedKey::F5 => (15, '~'),
+        NamedKey::F6 => (17, '~'),
+        NamedKey::F7 => (18, '~'),
+        NamedKey::F8 => (19, '~'),
+        NamedKey::F9 => (20, '~'),
+        NamedKey::F10 => (21, '~'),
+        NamedKey::F11 => (23, '~'),
+        NamedKey::F12 => (24, '~'),
+        _ => return None,
+    })
+}
+
+/// The bytes for a key, in the style the program asked for.
+pub fn encode(press: &Press, mode: TermMode) -> Option<Vec<u8>> {
+    let newer = mode.intersects(TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC);
+    match press.action {
+        Action::Release if !mode.contains(TermMode::REPORT_EVENT_TYPES) => None,
+        Action::Press | Action::Repeat if !newer => older_codes(press, mode.contains(TermMode::APP_CURSOR)),
+        _ => newer_codes(press, mode),
+    }
+}
+
+/// The "kitty" key codes, which can tell Shift+Enter from Enter. Programs turn them on.
+/// The rules: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
+fn newer_codes(press: &Press, mode: TermMode) -> Option<Vec<u8>> {
+    let Press { key, mods, action, .. } = *press;
+    let every_key = mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
+    let released = action == Action::Release;
+    let typing = matches!(key, Key::Character(_) | Key::Named(NamedKey::Space)) && (mods - ModifiersState::SHIFT).is_empty();
+    let editing = matches!(key, Key::Named(NamedKey::Enter | NamedKey::Tab | NamedKey::Backspace));
+
+    // Typing stays plain text. So do Enter, Tab and Backspace alone, so that you can still
+    // type `reset` if a program crashes and leaves these codes on.
+    if !every_key && (typing || editing && (released || mods.is_empty())) {
+        return if released { None } else { older_codes(press, false) };
+    }
+
+    let (mut name, end) = match key {
+        Key::Named(NamedKey::Escape) => ("27".into(), 'u'),
+        Key::Named(NamedKey::Enter) => ("13".into(), 'u'),
+        Key::Named(NamedKey::Tab) => ("9".into(), 'u'),
+        Key::Named(NamedKey::Backspace) => ("127".into(), 'u'),
+        Key::Named(NamedKey::Space) => ("32".into(), 'u'),
+        Key::Named(named) => code_name(named).map(|(n, end)| (n.to_string(), end))?,
+        Key::Character(typed) => (character_name(press, typed.chars().next()?, mode), 'u'),
+        _ => return None,
+    };
+
+    let modifiers = 1 + u8::from(mods.shift_key()) + 2 * u8::from(mods.alt_key()) + 4 * u8::from(mods.control_key()) + 8 * u8::from(mods.super_key());
+    let event = match action {
+        Action::Repeat if mode.contains(TermMode::REPORT_EVENT_TYPES) => ":2",
+        Action::Release => ":3",
+        _ => "",
+    };
+    let text = press.text.filter(|t| {
+        every_key && typing && !released && mode.contains(TermMode::REPORT_ASSOCIATED_TEXT) && !t.contains(char::is_control)
+    });
+    if modifiers > 1 || !event.is_empty() || text.is_some() {
+        name += &format!(";{modifiers}{event}");
+    } else if name == "1" {
+        name.clear();
+    }
+    if let Some(text) = text {
+        let codes: Vec<String> = text.chars().map(|c| u32::from(c).to_string()).collect();
+        name += &format!(";{}", codes.join(":"));
+    }
+    Some(format!("\x1b[{name}{end}").into_bytes())
+}
+
+/// Names a letter key by its Unicode number. No program has shortcuts on Burmese letters, so
+/// those also carry the English key in the same place, or Ctrl+C would stop working.
+fn character_name(press: &Press, typed: char, mode: TermMode) -> String {
+    let plain = match &press.unshifted {
+        Key::Character(s) => s.chars().next().unwrap_or(typed),
+        _ => typed,
+    };
+    let english = english_key(press.physical).filter(|_| !plain.is_ascii());
+    let number = u32::from(plain);
+    if !mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+        return english.map_or(number, u32::from).to_string();
+    }
+    let shifted = (press.mods.shift_key() && typed != plain).then(|| u32::from(typed).to_string());
+    match (shifted, english.map(u32::from)) {
+        (None, None) => number.to_string(),
+        (Some(shifted), None) => format!("{number}:{shifted}"),
+        (shifted, Some(english)) => format!("{number}:{}:{english}", shifted.unwrap_or_default()),
+    }
+}
+
+fn older_codes(press: &Press, app_cursor: bool) -> Option<Vec<u8>> {
+    let Press { key, physical, text, mods, .. } = *press;
     let (shift, alt, ctrl) = (mods.shift_key(), mods.alt_key(), mods.control_key());
     let code = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
     let letter = |c: char| match (code, app_cursor) {
@@ -43,29 +177,12 @@ pub fn encode(key: &Key, physical: PhysicalKey, text: Option<&str>, mods: Modifi
             NamedKey::Backspace => escaped(if ctrl { "\x08" } else { "\x7f" }),
             NamedKey::Space if ctrl => escaped("\0"),
             NamedKey::Space => escaped(" "),
-            NamedKey::ArrowUp => letter('A'),
-            NamedKey::ArrowDown => letter('B'),
-            NamedKey::ArrowRight => letter('C'),
-            NamedKey::ArrowLeft => letter('D'),
-            NamedKey::Home => letter('H'),
-            NamedKey::End => letter('F'),
-            NamedKey::Insert => number(2),
-            NamedKey::Delete => number(3),
-            NamedKey::PageUp => number(5),
-            NamedKey::PageDown => number(6),
-            NamedKey::F1 => letter('P'),
-            NamedKey::F2 => letter('Q'),
             NamedKey::F3 => letter('R'),
-            NamedKey::F4 => letter('S'),
-            NamedKey::F5 => number(15),
-            NamedKey::F6 => number(17),
-            NamedKey::F7 => number(18),
-            NamedKey::F8 => number(19),
-            NamedKey::F9 => number(20),
-            NamedKey::F10 => number(21),
-            NamedKey::F11 => number(23),
-            NamedKey::F12 => number(24),
-            _ => return text.map(|t| t.as_bytes().to_vec()),
+            _ => match code_name(named) {
+                Some((1, end)) => letter(end),
+                Some((n, _)) => number(n),
+                None => return text.map(|t| t.as_bytes().to_vec()),
+            },
         };
         return Some(s.into_bytes());
     }
@@ -99,8 +216,19 @@ pub fn clean_paste(text: &str, bracketed: bool) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    const NONE: ModifiersState = ModifiersState::empty();
+    /// What Claude Code asks for.
+    const NEWER: TermMode = TermMode::DISAMBIGUATE_ESC_CODES.union(TermMode::REPORT_ALTERNATE_KEYS);
+
+    fn act(key: Key, code: KeyCode, text: Option<&str>, mods: ModifiersState, action: Action, mode: TermMode) -> Option<String> {
+        let press = Press { key: &key, unshifted: key.clone(), physical: PhysicalKey::Code(code), text, mods, action };
+        encode(&press, mode).map(|b| String::from_utf8(b).unwrap())
+    }
     fn press(key: Key, code: KeyCode, text: Option<&str>, mods: ModifiersState) -> Vec<u8> {
-        encode(&key, PhysicalKey::Code(code), text, mods, false).unwrap()
+        act(key, code, text, mods, Action::Press, TermMode::empty()).unwrap().into_bytes()
+    }
+    fn newer(key: Key, code: KeyCode, text: Option<&str>, mods: ModifiersState) -> String {
+        act(key, code, text, mods, Action::Press, NEWER).unwrap()
     }
 
     #[test]
@@ -117,9 +245,66 @@ mod tests {
 
     #[test]
     fn arrows_follow_the_program() {
-        let up = |app| encode(&Key::Named(NamedKey::ArrowUp), PhysicalKey::Code(KeyCode::ArrowUp), None, ModifiersState::empty(), app).unwrap();
-        assert_eq!(up(false), b"\x1b[A");
-        assert_eq!(up(true), b"\x1bOA");
+        let up = |mode| act(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, None, NONE, Action::Press, mode).unwrap();
+        assert_eq!(up(TermMode::empty()), "\x1b[A");
+        assert_eq!(up(TermMode::APP_CURSOR), "\x1bOA");
+    }
+
+    #[test]
+    fn shift_enter_differs_from_enter_when_a_program_asks() {
+        let enter = || Key::Named(NamedKey::Enter);
+        assert_eq!(press(enter(), KeyCode::Enter, Some("\r"), ModifiersState::SHIFT), b"\r");
+        assert_eq!(newer(enter(), KeyCode::Enter, Some("\r"), ModifiersState::SHIFT), "\x1b[13;2u");
+        assert_eq!(newer(enter(), KeyCode::Enter, Some("\r"), NONE), "\r");
+    }
+
+    #[test]
+    fn newer_codes_keep_ctrl_c_on_a_burmese_layout() {
+        let key = || Key::Character("ခ".into());
+        assert_eq!(newer(key(), KeyCode::KeyC, Some("ခ"), ModifiersState::CONTROL), "\x1b[4097::99;5u");
+        let only_disambiguate = act(key(), KeyCode::KeyC, None, ModifiersState::CONTROL, Action::Press, TermMode::DISAMBIGUATE_ESC_CODES);
+        assert_eq!(only_disambiguate.unwrap(), "\x1b[99;5u");
+        assert_eq!(newer(Key::Character("c".into()), KeyCode::KeyC, Some("c"), ModifiersState::CONTROL), "\x1b[99;5u");
+    }
+
+    #[test]
+    fn newer_codes_leave_typing_alone() {
+        assert_eq!(newer(Key::Character("မ".into()), KeyCode::KeyR, Some("မ"), NONE), "မ");
+        assert_eq!(newer(Key::Character("A".into()), KeyCode::KeyA, Some("A"), ModifiersState::SHIFT), "A");
+        assert_eq!(newer(Key::Named(NamedKey::Space), KeyCode::Space, Some(" "), NONE), " ");
+        assert_eq!(newer(Key::Named(NamedKey::Backspace), KeyCode::Backspace, None, NONE), "\x7f");
+    }
+
+    #[test]
+    fn newer_codes_for_other_keys() {
+        assert_eq!(newer(Key::Named(NamedKey::Escape), KeyCode::Escape, None, NONE), "\x1b[27u");
+        assert_eq!(newer(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, None, NONE), "\x1b[A");
+        assert_eq!(newer(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, None, ModifiersState::SHIFT), "\x1b[1;2A");
+        assert_eq!(newer(Key::Named(NamedKey::F3), KeyCode::F3, None, NONE), "\x1b[13~");
+        assert_eq!(newer(Key::Named(NamedKey::Delete), KeyCode::Delete, None, ModifiersState::CONTROL), "\x1b[3;5~");
+    }
+
+    #[test]
+    fn key_releases_are_sent_only_when_asked() {
+        let ctrl_c = |mode| act(Key::Character("c".into()), KeyCode::KeyC, None, ModifiersState::CONTROL, Action::Release, mode);
+        assert_eq!(ctrl_c(TermMode::empty()), None);
+        assert_eq!(ctrl_c(NEWER), None);
+        assert_eq!(ctrl_c(NEWER | TermMode::REPORT_EVENT_TYPES).unwrap(), "\x1b[99;5:3u");
+        let enter = act(Key::Named(NamedKey::Enter), KeyCode::Enter, None, NONE, Action::Release, NEWER | TermMode::REPORT_EVENT_TYPES);
+        assert_eq!(enter, None);
+    }
+
+    #[test]
+    fn every_key_can_be_a_code() {
+        let all = NEWER | TermMode::REPORT_ALL_KEYS_AS_ESC;
+        let shift_1 = |mode| {
+            let press = Press { key: &Key::Character("!".into()), unshifted: Key::Character("1".into()), physical: PhysicalKey::Code(KeyCode::Digit1), text: Some("!"), mods: ModifiersState::SHIFT, action: Action::Press };
+            String::from_utf8(encode(&press, mode).unwrap()).unwrap()
+        };
+        assert_eq!(shift_1(all), "\x1b[49:33;2u");
+        assert_eq!(shift_1(all | TermMode::REPORT_ASSOCIATED_TEXT), "\x1b[49:33;2;33u");
+        let a = act(Key::Character("a".into()), KeyCode::KeyA, Some("a"), NONE, Action::Press, all | TermMode::REPORT_ASSOCIATED_TEXT);
+        assert_eq!(a.unwrap(), "\x1b[97;1;97u");
     }
 
     #[test]

@@ -27,9 +27,11 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::ModifiersState;
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
 use crate::clipboard::Clipboard;
+use crate::keys::{Action, Press};
 use crate::screen::{Canvas, Cell, CursorShape, Frame, Look};
 use crate::shell::{Engine, Listener, Size};
 use crate::text::{Metrics, Text};
@@ -260,11 +262,17 @@ impl App {
 
     fn key(&mut self, event: &KeyEvent) {
         let Some(open) = &self.open else { return };
-        if event.state != ElementState::Pressed || !self.composing.is_empty() {
+        if !self.composing.is_empty() {
             return;
         }
+        let action = match event.state {
+            ElementState::Released => Action::Release,
+            ElementState::Pressed if event.repeat => Action::Repeat,
+            ElementState::Pressed => Action::Press,
+        };
         if self.mods.control_key() && self.mods.shift_key() {
             match keys::latin(&event.logical_key, event.physical_key) {
+                Some('c' | 'v' | 'n') if action == Action::Release => return,
                 Some('c') => return self.copy(),
                 Some('v') => return self.paste(),
                 Some('n') => {
@@ -276,10 +284,18 @@ impl App {
                 _ => {}
             }
         }
-        let app_cursor = open.mode().contains(TermMode::APP_CURSOR);
-        let text = event.text.as_deref();
-        if let Some(bytes) = keys::encode(&event.logical_key, event.physical_key, text, self.mods, app_cursor) {
-            self.type_text(bytes);
+        let press = Press {
+            key: &event.logical_key,
+            unshifted: event.key_without_modifiers(),
+            physical: event.physical_key,
+            text: event.text.as_deref(),
+            mods: self.mods,
+            action,
+        };
+        match keys::encode(&press, open.mode()) {
+            Some(bytes) if action == Action::Release => open.send(bytes),
+            Some(bytes) => self.type_text(bytes),
+            None => {}
         }
     }
 
