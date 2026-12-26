@@ -6,9 +6,10 @@ lined up. It runs your normal shell. No browser inside.
 ## Install (Ubuntu 24.04 or newer)
 
 ```bash
-sudo apt install rustup build-essential pkg-config fonts-noto-core
+sudo apt install git rustup build-essential pkg-config fonts-noto-core
 rustup default stable
-cd ~/Workspace/wathon/mterm
+git clone https://github.com/Wathon/mterm.git
+cd mterm
 cargo install --path . --locked
 ~/.cargo/bin/mterm
 ```
