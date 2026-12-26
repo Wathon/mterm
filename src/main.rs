@@ -175,6 +175,7 @@ impl Open {
             columns: self.size.columns,
             cells: Vec::with_capacity(self.size.columns * self.size.rows),
             cursor: None,
+            typing_at: None,
             composing: composing.to_owned(),
             note: note.map(str::to_owned),
         };
@@ -215,8 +216,10 @@ impl Open {
             EngineCursor::HollowBlock => Some(CursorShape::Outline),
             EngineCursor::Block => Some(CursorShape::Block),
         };
-        if let Some(shape) = shape.filter(|_| (0..self.size.rows as i32).contains(&row)) {
-            frame.cursor = Some((content.cursor.point.column.0, row as usize, shape));
+        if (0..self.size.rows as i32).contains(&row) {
+            let (col, row) = (content.cursor.point.column.0, row as usize);
+            frame.typing_at = Some((col, row));
+            frame.cursor = shape.map(|shape| (col, row, shape));
         }
         frame
     }
@@ -439,7 +442,7 @@ impl App {
         let area = open.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(area.width), NonZeroU32::new(area.height)) else { return };
         let frame = open.frame(self.focused, &self.composing, self.note.as_ref().map(|n| n.0.as_str()));
-        if let Some((col, row, _)) = frame.cursor {
+        if let Some((col, row)) = frame.typing_at {
             let pad = padding(&open.window) as u32;
             let at = PhysicalPosition::new(pad + col as u32 * open.metrics.cell_width, pad + row as u32 * open.metrics.cell_height);
             open.window.set_ime_cursor_area(at, PhysicalSize::new(open.metrics.cell_width, open.metrics.cell_height));

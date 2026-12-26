@@ -39,6 +39,8 @@ pub struct Frame {
     pub columns: usize,
     pub cells: Vec<Cell>,
     pub cursor: Option<(usize, usize, CursorShape)>, // column, row, shape
+    /// Column and row of the cursor even when a program hides it, as Claude Code does.
+    pub typing_at: Option<(usize, usize)>,
     /// Text still being composed by the keyboard's input method.
     pub composing: String,
     /// A short message from mterm itself, shown in the top right corner.
@@ -205,7 +207,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, paddin
             }
         }
 
-        if let Some((col, _, _)) = frame.cursor.filter(|c| c.1 == row && !frame.composing.is_empty()) {
+        if let Some((col, _)) = frame.typing_at.filter(|t| t.1 == row && !frame.composing.is_empty()) {
             let look = Look { colour: settings::FOREGROUND, underline: true, ..Look::default() };
             let width = painter.text.shape(&frame.composing, false).width * burmese_size;
             painter.canvas.fill(x_of(col), top, width + 2.0, ch, settings::SELECTION);
@@ -236,5 +238,31 @@ fn draw_cursor(canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32, shape: Curso
             canvas.fill(x, y, 1.0, h, colour);
             canvas.fill(x + w - 1.0, y, 1.0, h, colour);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: f32 = 16.0;
+
+    /// Draw one line, ten cells wide, and return its pixels and the width of a cell.
+    fn picture(text: &mut Text, mut frame: Frame) -> (Vec<u32>, usize) {
+        let m = text.metrics(SIZE);
+        frame.columns = 10;
+        frame.cells.resize(10, Cell { letter: ' ', background: settings::BACKGROUND, ..Cell::default() });
+        let (width, height) = (10 * m.cell_width as usize, m.cell_height as usize);
+        let mut pixels = vec![0; width * height];
+        draw(&mut Canvas { pixels: &mut pixels, width, height }, text, &m, SIZE, 0.0, &frame);
+        (pixels, m.cell_width as usize)
+    }
+
+    #[test]
+    fn composing_text_shows_when_the_cursor_is_hidden() {
+        let Ok(mut text) = Text::new() else { return }; // no fonts on this computer
+        let (empty, _) = picture(&mut text, Frame::default());
+        let composing = Frame { typing_at: Some((2, 0)), composing: "ကျ".into(), ..Frame::default() };
+        assert!(picture(&mut text, composing).0 != empty);
     }
 }
