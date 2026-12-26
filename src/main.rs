@@ -26,13 +26,14 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
-use winit::keyboard::ModifiersState;
+use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{Window, WindowId};
+use winit::platform::x11::ActiveEventLoopExtX11;
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::clipboard::Clipboard;
-use crate::keys::{Action, Press};
+use crate::keys::{Action, Press, Shortcut};
 use crate::screen::{Canvas, Cell, CursorShape, Frame, Look};
 use crate::shell::{Engine, Listener, Size};
 use crate::text::{Metrics, Text};
@@ -50,6 +51,7 @@ struct Open {
     shell_id: u32,
     metrics: Metrics,
     size: Size,
+    text_size: f32,
 }
 
 struct App {
@@ -58,6 +60,11 @@ struct App {
     open: Option<Open>,
     clipboard: Clipboard,
     mods: ModifiersState,
+    /// Keys that were already down when the window got the keyboard. X11 can report them as new,
+    /// and then one long Ctrl+Shift+W would close window after window.
+    held_before: Vec<PhysicalKey>,
+    /// Whether any key has moved since the window got the keyboard.
+    heard_keys: bool,
     mouse: PhysicalPosition<f64>,
     selecting: bool,
     /// The mouse button being held: 0, 1 or 2 for left, middle or right.
@@ -83,6 +90,8 @@ fn main() {
         open: None,
         clipboard: Clipboard::None,
         mods: ModifiersState::empty(),
+        held_before: Vec::new(),
+        heard_keys: false,
         mouse: PhysicalPosition::default(),
         selecting: false,
         held: None,
@@ -109,8 +118,8 @@ fn padding(window: &Window) -> f32 {
     (settings::PADDING as f32 * window.scale_factor() as f32).round()
 }
 
-fn font_size(window: &Window) -> f32 {
-    settings::FONT_SIZE * window.scale_factor() as f32
+fn font_size(window: &Window, text_size: f32) -> f32 {
+    text_size * window.scale_factor() as f32
 }
 
 fn grid_size(window: &Window, m: &Metrics, area: PhysicalSize<u32>) -> Size {
@@ -293,34 +302,53 @@ impl App {
         self.dirty = true;
     }
 
-    fn key(&mut self, event: &KeyEvent) {
+    /// Change the size of the text. The window stays as it is, so the columns change.
+    fn set_text_size(&mut self, size: f32) {
+        let Some(open) = &mut self.open else { return };
+        open.text_size = size.clamp(6.0, 72.0);
+        let area = open.window.inner_size();
+        self.resize(area, true);
+    }
+
+    fn run(&mut self, shortcut: Shortcut, events: &ActiveEventLoop) {
+        let Some(open) = &self.open else { return };
+        self.dirty = true;
+        match shortcut {
+            Shortcut::Copy => self.copy(),
+            Shortcut::Paste => self.paste(),
+            Shortcut::SelectAll => shell::select_all(&mut open.engine.lock()),
+            Shortcut::Clear => shell::clear(&mut open.engine.lock()),
+            Shortcut::NewWindow => {
+                if let Ok(program) = std::env::current_exe() {
+                    let mut window = std::process::Command::new(program);
+                    if let Some(folder) = shell::folder(open.shell_id) {
+                        window.current_dir(folder);
+                    }
+                    let _ = window.spawn();
+                }
+            }
+            Shortcut::Close => self.close(events),
+            Shortcut::FullScreen => {
+                let full = open.window.fullscreen().is_some();
+                open.window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
+            }
+            Shortcut::BiggerText => self.set_text_size(open.text_size + 1.0),
+            Shortcut::SmallerText => self.set_text_size(open.text_size - 1.0),
+            Shortcut::NormalText => self.set_text_size(settings::FONT_SIZE),
+            Shortcut::Scroll(by) => open.engine.lock().scroll_display(by),
+        }
+    }
+
+    fn key(&mut self, event: &KeyEvent, events: &ActiveEventLoop) {
         let Some(open) = &self.open else { return };
         if !self.composing.is_empty() {
             return;
         }
         let action = match event.state {
             ElementState::Released => Action::Release,
-            ElementState::Pressed if event.repeat => Action::Repeat,
+            ElementState::Pressed if event.repeat || self.held_before.contains(&event.physical_key) => Action::Repeat,
             ElementState::Pressed => Action::Press,
         };
-        if self.mods.control_key() && self.mods.shift_key() {
-            match keys::latin(&event.logical_key, event.physical_key) {
-                Some('c' | 'v' | 'n') if action == Action::Release => return,
-                Some('c') => return self.copy(),
-                Some('v') => return self.paste(),
-                Some('n') => {
-                    if let Ok(program) = std::env::current_exe() {
-                        let mut window = std::process::Command::new(program);
-                        if let Some(folder) = shell::folder(open.shell_id) {
-                            window.current_dir(folder);
-                        }
-                        let _ = window.spawn();
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
         let press = Press {
             key: &event.logical_key,
             unshifted: event.key_without_modifiers(),
@@ -329,18 +357,33 @@ impl App {
             mods: self.mods,
             action,
         };
-        match keys::encode(&press, open.mode()) {
+        let (mode, selected) = {
+            let term = open.engine.lock();
+            (*term.mode(), term.selection.as_ref().is_some_and(|s| !s.is_empty()))
+        };
+        if let Some(shortcut) = keys::shortcut(&press, mode, selected) {
+            if action == Action::Press || action == Action::Repeat && shortcut.repeats() {
+                self.run(shortcut, events);
+            }
+            return;
+        }
+        match keys::encode(&press, mode) {
             Some(bytes) if action == Action::Release => open.send(bytes),
             Some(bytes) => self.type_text(bytes),
             None => {}
         }
     }
 
-    /// Tell a program such as vim or htop about the mouse. Holding Shift selects text instead.
+    /// Holding Shift, or Alt as in iTerm2, keeps the mouse for mterm while a program uses it.
+    fn own_mouse(&self) -> bool {
+        self.mods.shift_key() || self.mods.alt_key()
+    }
+
+    /// Tell a program such as vim or htop about the mouse.
     fn report_mouse(&self, button: u8, pressed: bool) -> bool {
         let Some(open) = &self.open else { return false };
         let mode = open.mode();
-        if !mode.intersects(TermMode::MOUSE_MODE) || !mode.contains(TermMode::SGR_MOUSE) || self.mods.shift_key() {
+        if !mode.intersects(TermMode::MOUSE_MODE) || !mode.contains(TermMode::SGR_MOUSE) || self.own_mouse() {
             return false;
         }
         let (view, _, _) = open.cell_at(self.mouse);
@@ -397,7 +440,7 @@ impl App {
     fn scroll(&mut self, delta: MouseScrollDelta) {
         let Some(open) = &self.open else { return };
         let mode = open.mode();
-        let reporting = mode.intersects(TermMode::MOUSE_MODE) && !self.mods.shift_key();
+        let reporting = mode.intersects(TermMode::MOUSE_MODE) && !self.own_mouse();
         self.wheel += match delta {
             // Programs choose for themselves how far one step of the wheel goes.
             MouseScrollDelta::LineDelta(_, y) if reporting => f64::from(y),
@@ -422,13 +465,13 @@ impl App {
         }
     }
 
-    fn resize(&mut self, area: PhysicalSize<u32>, new_scale: bool) {
+    fn resize(&mut self, area: PhysicalSize<u32>, new_metrics: bool) {
         let Some(open) = &mut self.open else { return };
-        if new_scale {
-            open.metrics = self.text.metrics(font_size(&open.window));
+        if new_metrics {
+            open.metrics = self.text.metrics(font_size(&open.window, open.text_size));
         }
         let size = grid_size(&open.window, &open.metrics, area);
-        if size != open.size || new_scale {
+        if size != open.size || new_metrics {
             open.size = size;
             open.engine.lock().resize(size);
             open.shell.on_resize(window_size(size, &open.metrics));
@@ -453,7 +496,7 @@ impl App {
         }
         let Ok(mut buffer) = open.surface.buffer_mut() else { return };
         let mut canvas = Canvas { pixels: &mut buffer, width: area.width as usize, height: area.height as usize };
-        screen::draw(&mut canvas, &mut self.text, &open.metrics, font_size(&open.window), padding(&open.window), &frame);
+        screen::draw(&mut canvas, &mut self.text, &open.metrics, font_size(&open.window, open.text_size), padding(&open.window), &frame);
         open.window.pre_present_notify();
         let _ = buffer.present();
     }
@@ -468,12 +511,12 @@ impl App {
         window.set_ime_allowed(true);
         let context = softbuffer::Context::new(events.owned_display_handle()).map_err(|e| e.to_string())?;
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
-        let metrics = self.text.metrics(font_size(&window));
+        let metrics = self.text.metrics(font_size(&window, settings::FONT_SIZE));
         let size = grid_size(&window, &metrics, window.inner_size());
         let (engine, shell, shell_id) = shell::start(self.listener.clone(), size, window_size(size, &metrics))
             .map_err(|e| format!("Could not start your shell: {e}"))?;
         self.clipboard = Clipboard::new(&window);
-        self.open = Some(Open { window, surface, engine, shell, shell_id, metrics, size });
+        self.open = Some(Open { window, surface, engine, shell, shell_id, metrics, size, text_size: settings::FONT_SIZE });
         Ok(())
     }
 }
@@ -525,13 +568,30 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::Focused(on) => {
                 self.focused = on;
+                self.held_before.clear();
+                self.heard_keys = false;
                 self.dirty = true;
                 if let Some(open) = self.open.as_ref().filter(|o| o.mode().contains(TermMode::FOCUS_IN_OUT)) {
                     open.send(if on { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
                 }
             }
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
-            WindowEvent::KeyboardInput { event, .. } => self.key(&event),
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                let (key, pressed) = (event.physical_key, event.state.is_pressed());
+                // X11 usually lists the keys that were already down. If it did not, the first key
+                // we hear of comes with Ctrl or Shift down that we never saw being pressed.
+                let first = !std::mem::replace(&mut self.heard_keys, true);
+                let unexplained = first && events.is_x11() && !self.mods.is_empty();
+                if pressed && (is_synthetic || unexplained) {
+                    self.held_before.push(key);
+                }
+                if !(pressed && is_synthetic) {
+                    self.key(&event, events);
+                }
+                if !pressed {
+                    self.held_before.retain(|held| *held != key);
+                }
+            }
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 // GNOME also sends this, empty, after everything we draw. Drawing again because
                 // of that would go on forever.

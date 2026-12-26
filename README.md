@@ -31,12 +31,43 @@ rm ~/.local/share/icons/hicolor/scalable/apps/mterm.svg
 
 ## Keys
 
-| Keys | Action |
-|---|---|
-| Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste |
-| Ctrl+Shift+N | New window in the same folder |
-| Double / triple click | Select a word / line |
-| Shift + drag | Select text inside vim, htop and similar |
+These are iTerm2's shortcuts, with the Win key in place of ⌘. Ctrl+Shift works too.
+
+| Keys | Or | Action |
+|---|---|---|
+| Win+C | Ctrl+Shift+C | Copy |
+| Win+V * | Ctrl+Shift+V | Paste |
+| Win+A * | Ctrl+Shift+A | Select everything, with the history |
+| Win+K | Ctrl+Shift+K | Clear the screen and the history |
+| Win+N * | Ctrl+Shift+N | New window in the same folder |
+| Win+W | Ctrl+Shift+W | Close the window |
+| Win+Enter | Ctrl+Shift+Enter | Full screen, and back |
+| Win++ | Ctrl++ | Bigger text |
+| Win+- | Ctrl+- | Smaller text |
+| Win+0 * | Ctrl+0 | Normal text |
+| Ctrl+Shift+↑ / ↓ | | Scroll one line |
+| Shift+PageUp / PageDown | | Scroll one page |
+| Ctrl+Shift+Home / End | | Go to the top / bottom |
+| Double / triple click | | Select a word / line |
+| Alt + drag | Shift + drag | Select text inside vim, htop and similar |
+
+GNOME takes the keys marked * before mterm can see them. To give them to mterm:
+
+```bash
+gsettings set org.gnome.shell.keybindings toggle-message-tray "['<Super>m']"
+gsettings set org.gnome.shell.keybindings focus-active-notification "[]"
+gsettings set org.gnome.shell.keybindings toggle-application-view "[]"
+gsettings set org.gnome.shell.extensions.dash-to-dock app-hotkey-10 "[]"  # Ubuntu's dock
+```
+
+This changes the whole desktop. Win+M still opens your notifications, and pressing
+Win twice quickly still shows all apps. To undo a line, use `gsettings reset` and
+leave out the last part, for example
+`gsettings reset org.gnome.shell.keybindings toggle-message-tray`.
+
+GNOME also moves windows with Win and the arrows, so scrolling uses Ctrl+Shift.
+Ctrl+Shift+- is left alone because it means "undo" in Claude Code and in shells.
+Programs that fill the screen, such as vim, get the scrolling keys themselves.
 
 ## How it works
 
@@ -46,7 +77,7 @@ rm ~/.local/share/icons/hicolor/scalable/apps/mterm.svg
 | `src/burmese.rs` | Finds Burmese phrases and fits them to their columns |
 | `src/text.rs` | Finds fonts, shapes text, turns letters into pixels |
 | `src/screen.rs` | Draws the whole window |
-| `src/keys.rs` | Turns key presses into bytes, and cleans pasted text |
+| `src/keys.rs` | The shortcuts. Turns other keys into bytes, and cleans pasted text |
 | `src/clipboard.rs` | Copy and paste on Wayland and X11 |
 | `src/shell.rs` | Starts the shell |
 | `src/main.rs` | The window, mouse and events |

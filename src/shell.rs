@@ -8,9 +8,13 @@ use std::{env, fs, io};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Notifier};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Osc52, Term};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::{ClearMode, Handler};
 use winit::event_loop::EventLoopProxy;
 
 use crate::settings;
@@ -43,6 +47,35 @@ impl Dimensions for Size {
 }
 
 pub type Engine = Arc<FairMutex<Term<Listener>>>;
+
+/// Select everything on the screen and in the history.
+pub fn select_all<L: EventListener>(term: &mut Term<L>) {
+    let grid = term.grid();
+    let (first, mut last) = (grid.topmost_line(), grid.bottommost_line());
+    while last > first && grid[last].is_clear() {
+        last -= 1;
+    }
+    let mut all = Selection::new(SelectionType::Simple, Point::new(first, Column(0)), Side::Left);
+    all.update(Point::new(last, grid.last_column()), Side::Right);
+    term.selection = Some(all);
+}
+
+/// Clear the screen and the history. The line you are typing on stays, and moves to the top.
+pub fn clear<L: EventListener>(term: &mut Term<L>) {
+    // Programs that fill the screen, such as vim, draw all of it themselves.
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return;
+    }
+    let grid = term.grid();
+    let mut above = grid.cursor.point.line.0;
+    // A long line covers several rows. Keep all of them.
+    while above > 0 && grid[Line(above - 1)][grid.last_column()].flags.contains(Flags::WRAPLINE) {
+        above -= 1;
+    }
+    term.scroll_up(above as usize);
+    term.grid_mut().cursor.point.line -= above;
+    term.clear_screen(ClearMode::Saved);
+}
 
 /// Your saved default shell. $SHELL can be out of date until you log in again.
 fn saved_shell() -> Option<String> {
@@ -112,7 +145,48 @@ pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(
 
 #[cfg(test)]
 mod tests {
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::vte::ansi::Processor;
+
     use super::*;
+
+    /// A terminal with 4 rows of 10 columns, after a program has printed something.
+    fn printed(text: &str) -> Term<VoidListener> {
+        let mut term = Term::new(Config::default(), &Size { columns: 10, rows: 4 }, VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, text.as_bytes());
+        term
+    }
+    fn everything(term: &mut Term<VoidListener>) -> String {
+        select_all(term);
+        term.selection_to_string().unwrap_or_default()
+    }
+
+    #[test]
+    fn selects_the_history_too_but_not_the_empty_rows() {
+        assert_eq!(everything(&mut printed("1\r\n2\r\n3\r\n4\r\n5\r\n6")), "1\n2\n3\n4\n5\n6");
+        assert_eq!(everything(&mut printed("မာ\r\n\r\nb")), "မာ\n\nb");
+        assert_eq!(everything(&mut printed("")).trim(), "");
+    }
+
+    #[test]
+    fn clearing_keeps_the_line_you_are_typing_on() {
+        let mut term = printed("1\r\n2\r\n3\r\n4\r\n5\r\n$ a long command");
+        term.scroll_display(alacritty_terminal::grid::Scroll::Top);
+        clear(&mut term);
+        assert_eq!(everything(&mut term), "$ a long command");
+        assert_eq!(term.grid().cursor.point, Point::new(Line(1), Column(6)));
+        assert_eq!((term.grid().history_size(), term.grid().display_offset()), (0, 0));
+        clear(&mut term);
+        assert_eq!(everything(&mut term), "$ a long command");
+    }
+
+    #[test]
+    fn clearing_leaves_full_screen_programs_alone() {
+        let mut term = printed("1\r\n2\x1b[?1049h\x1b[Hvim\r\n~\r\n~");
+        clear(&mut term);
+        assert_eq!(everything(&mut term), "vim\n~\n~");
+    }
 
     #[test]
     fn knows_when_a_program_is_running() {

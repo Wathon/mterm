@@ -1,5 +1,6 @@
 //! Turns key presses into the bytes a shell expects.
 
+use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
@@ -21,9 +22,75 @@ pub struct Press<'a> {
     pub action: Action,
 }
 
+/// Something mterm does itself when you press a key.
+#[derive(Clone, Copy, Debug)]
+pub enum Shortcut {
+    Copy,
+    Paste,
+    SelectAll,
+    Clear,
+    NewWindow,
+    Close,
+    FullScreen,
+    BiggerText,
+    SmallerText,
+    NormalText,
+    Scroll(Scroll),
+}
+
+impl Shortcut {
+    /// Whether to do it again and again while the key is held. Closing must not repeat: it
+    /// would answer its own warning about a running program.
+    pub fn repeats(self) -> bool {
+        matches!(self, Self::Paste | Self::BiggerText | Self::SmallerText | Self::Scroll(_))
+    }
+}
+
+/// mterm's own shortcuts. They are iTerm2's, with the Win key in place of the Mac's Command key.
+/// Desktops keep some Win keys for themselves, so Ctrl+Shift does the same.
+/// `selected` says whether any text is selected in mterm.
+pub fn shortcut(press: &Press, mode: TermMode, selected: bool) -> Option<Shortcut> {
+    let ctrl = press.mods == ModifiersState::CONTROL;
+    let shift = press.mods == ModifiersState::SHIFT;
+    let win = press.mods == ModifiersState::SUPER;
+    let command = win || press.mods == ModifiersState::CONTROL | ModifiersState::SHIFT;
+
+    if let Key::Named(named) = press.key {
+        let scroll = match named {
+            NamedKey::Enter if command => return Some(Shortcut::FullScreen),
+            NamedKey::PageUp if command || shift => Scroll::PageUp,
+            NamedKey::PageDown if command || shift => Scroll::PageDown,
+            NamedKey::ArrowUp if command => Scroll::Delta(1),
+            NamedKey::ArrowDown if command => Scroll::Delta(-1),
+            NamedKey::Home if command => Scroll::Top,
+            NamedKey::End if command => Scroll::Bottom,
+            _ => return None,
+        };
+        // Programs that fill the screen, such as vim, have no history here. They get these keys.
+        return (!mode.contains(TermMode::ALT_SCREEN)).then_some(Shortcut::Scroll(scroll));
+    }
+
+    Some(match latin(&press.unshifted, press.physical)? {
+        // Claude Code can copy its own selection with this key. A program that uses the older
+        // codes must never get it, because there it means Ctrl+C and would stop the program.
+        'c' if command && (selected || !newer(mode)) => Shortcut::Copy,
+        'v' if command => Shortcut::Paste,
+        'a' if command => Shortcut::SelectAll,
+        'k' if command => Shortcut::Clear,
+        'n' if command => Shortcut::NewWindow,
+        'w' if command => Shortcut::Close,
+        // Win+Shift too, because most keyboards need Shift to type a plus.
+        '=' | '+' if command || ctrl || press.mods == ModifiersState::SUPER | ModifiersState::SHIFT => Shortcut::BiggerText,
+        // Not Ctrl+Shift+-, which is "undo" in Claude Code and in shells.
+        '-' if win || ctrl => Shortcut::SmallerText,
+        '0' if command || ctrl => Shortcut::NormalText,
+        _ => return None,
+    })
+}
+
 /// The English letter printed on a key, whatever layout is active. Without this
 /// Ctrl+C would stop working while a Burmese keyboard layout is selected.
-pub fn latin(key: &Key, physical: PhysicalKey) -> Option<char> {
+fn latin(key: &Key, physical: PhysicalKey) -> Option<char> {
     if let Key::Character(s) = key {
         if let Some(c) = s.chars().next().filter(char::is_ascii) {
             return Some(c.to_ascii_lowercase());
@@ -78,12 +145,16 @@ fn code_name(key: &NamedKey) -> Option<(u8, char)> {
     })
 }
 
+/// Whether the program asked for the newer key codes.
+fn newer(mode: TermMode) -> bool {
+    mode.intersects(TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC)
+}
+
 /// The bytes for a key, in the style the program asked for.
 pub fn encode(press: &Press, mode: TermMode) -> Option<Vec<u8>> {
-    let newer = mode.intersects(TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC);
     match press.action {
         Action::Release if !mode.contains(TermMode::REPORT_EVENT_TYPES) => None,
-        Action::Press | Action::Repeat if !newer => older_codes(press, mode.contains(TermMode::APP_CURSOR)),
+        Action::Press | Action::Repeat if !newer(mode) => older_codes(press, mode.contains(TermMode::APP_CURSOR)),
         _ => newer_codes(press, mode),
     }
 }
@@ -157,6 +228,10 @@ fn character_name(press: &Press, typed: char, mode: TermMode) -> String {
 
 fn older_codes(press: &Press, app_cursor: bool) -> Option<Vec<u8>> {
     let Press { key, physical, text, mods, .. } = *press;
+    // These codes cannot say "Win". Win+T must not type a "t".
+    if mods.super_key() {
+        return None;
+    }
     let (shift, alt, ctrl) = (mods.shift_key(), mods.alt_key(), mods.control_key());
     let code = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
     let letter = |c: char| match (code, app_cursor) {
@@ -313,6 +388,95 @@ mod tests {
         assert_eq!(shift_1(all | TermMode::REPORT_ASSOCIATED_TEXT), "\x1b[49:33;2;33u");
         let a = act(Key::Character("a".into()), KeyCode::KeyA, Some("a"), NONE, Action::Press, all | TermMode::REPORT_ASSOCIATED_TEXT);
         assert_eq!(a.unwrap(), "\x1b[97;1;97u");
+    }
+
+    const BOTH: ModifiersState = ModifiersState::CONTROL.union(ModifiersState::SHIFT);
+    const WIN: ModifiersState = ModifiersState::SUPER;
+    /// What mterm itself does for a key, or "" if the program gets it.
+    fn own(key: Key, code: KeyCode, mods: ModifiersState, mode: TermMode, selected: bool) -> String {
+        let press = Press { key: &key, unshifted: key.clone(), physical: PhysicalKey::Code(code), text: None, mods, action: Action::Press };
+        shortcut(&press, mode, selected).map_or(String::new(), |s| format!("{s:?}"))
+    }
+
+    #[test]
+    fn shortcuts_work_on_both_layouts() {
+        use KeyCode::*;
+        let keys = [
+            ("c", "ခ", KeyC, "Copy"), ("v", "လ", KeyV, "Paste"), ("a", "ေ", KeyA, "SelectAll"), ("k", "ု", KeyK, "Clear"),
+            ("n", "ည", KeyN, "NewWindow"), ("w", "တ", KeyW, "Close"), ("=", "=", Equal, "BiggerText"), ("0", "၀", Digit0, "NormalText"),
+        ];
+        for mods in [WIN, BOTH] {
+            for (english, burmese, code, does) in keys {
+                assert_eq!(own(Key::Character(english.into()), code, mods, TermMode::empty(), false), does);
+                assert_eq!(own(Key::Character(burmese.into()), code, mods, TermMode::empty(), false), does);
+            }
+            assert_eq!(own(Key::Named(NamedKey::Enter), Enter, mods, TermMode::ALT_SCREEN, false), "FullScreen");
+        }
+        for mods in [WIN, ModifiersState::CONTROL] {
+            for (typed, code, does) in [("=", Equal, "BiggerText"), ("-", Minus, "SmallerText"), ("0", Digit0, "NormalText")] {
+                assert_eq!(own(Key::Character(typed.into()), code, mods, TermMode::empty(), false), does);
+            }
+        }
+        assert_eq!(own(Key::Character("=".into()), Equal, WIN | ModifiersState::SHIFT, TermMode::empty(), false), "BiggerText");
+    }
+
+    #[test]
+    fn the_win_key_never_types() {
+        let win_t = |mode| act(Key::Character("t".into()), KeyCode::KeyT, Some("t"), WIN, Action::Press, mode);
+        assert_eq!(own(Key::Character("t".into()), KeyCode::KeyT, WIN, TermMode::empty(), false), "");
+        assert_eq!(win_t(TermMode::empty()), None);
+        assert_eq!(win_t(NEWER).unwrap(), "\x1b[116;9u", "Claude Code can still use it");
+        assert_eq!(act(Key::Named(NamedKey::Backspace), KeyCode::Backspace, None, WIN, Action::Press, TermMode::empty()), None);
+    }
+
+    #[test]
+    fn programs_keep_the_keys_they_need() {
+        use KeyCode::*;
+        let ctrl = ModifiersState::CONTROL;
+        for (typed, code) in [("c", KeyC), ("v", KeyV), ("a", KeyA), ("k", KeyK), ("n", KeyN), ("w", KeyW)] {
+            assert_eq!(own(Key::Character(typed.into()), code, ctrl, TermMode::empty(), true), "");
+            assert_eq!(own(Key::Character(typed.into()), code, BOTH | ModifiersState::ALT, TermMode::empty(), true), "");
+        }
+        assert_eq!(own(Key::Character("-".into()), Minus, BOTH, TermMode::empty(), false), "", "this is undo");
+        for (named, code) in [(NamedKey::Enter, Enter), (NamedKey::Home, Home), (NamedKey::ArrowUp, ArrowUp)] {
+            for mods in [NONE, ModifiersState::SHIFT, ctrl] {
+                assert_eq!(own(Key::Named(named), code, mods, TermMode::empty(), false), "");
+            }
+        }
+        assert_eq!(own(Key::Named(NamedKey::PageUp), PageUp, NONE, TermMode::empty(), false), "");
+    }
+
+    #[test]
+    fn scrolling_keys_go_to_programs_that_fill_the_screen() {
+        use KeyCode::*;
+        let shift = ModifiersState::SHIFT;
+        for (named, code, mods, does) in [
+            (NamedKey::PageUp, PageUp, shift, "Scroll(PageUp)"), (NamedKey::PageDown, PageDown, shift, "Scroll(PageDown)"),
+            (NamedKey::PageUp, PageUp, BOTH, "Scroll(PageUp)"), (NamedKey::PageDown, PageDown, BOTH, "Scroll(PageDown)"),
+            (NamedKey::ArrowUp, ArrowUp, BOTH, "Scroll(Delta(1))"), (NamedKey::ArrowDown, ArrowDown, BOTH, "Scroll(Delta(-1))"),
+            (NamedKey::Home, Home, BOTH, "Scroll(Top)"), (NamedKey::End, End, BOTH, "Scroll(Bottom)"),
+            (NamedKey::ArrowUp, ArrowUp, WIN, "Scroll(Delta(1))"), (NamedKey::Home, Home, WIN, "Scroll(Top)"),
+        ] {
+            assert_eq!(own(Key::Named(named), code, mods, TermMode::empty(), false), does);
+            assert_eq!(own(Key::Named(named), code, mods, TermMode::ALT_SCREEN, false), "");
+        }
+    }
+
+    #[test]
+    fn copying_nothing_never_stops_a_program() {
+        for (mods, code) in [(BOTH, "\x1b[99;6u"), (WIN, "\x1b[99;9u")] {
+            let copy = |mode, selected| own(Key::Character("c".into()), KeyCode::KeyC, mods, mode, selected);
+            assert_eq!(copy(TermMode::empty(), false), "Copy", "the older codes would send Ctrl+C");
+            assert_eq!(copy(NEWER, true), "Copy");
+            assert_eq!(copy(NEWER, false), "", "Claude Code copies its own selection");
+            assert_eq!(newer(Key::Character("c".into()), KeyCode::KeyC, None, mods), code);
+        }
+    }
+
+    #[test]
+    fn a_held_key_does_not_close_the_window() {
+        assert!(!Shortcut::Close.repeats() && !Shortcut::NewWindow.repeats() && !Shortcut::FullScreen.repeats());
+        assert!(Shortcut::Scroll(Scroll::PageUp).repeats() && Shortcut::BiggerText.repeats());
     }
 
     #[test]
