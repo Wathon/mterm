@@ -1,6 +1,7 @@
 //! Starts the shell and connects it to the terminal engine.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::{env, fs, io};
 
@@ -51,7 +52,13 @@ fn saved_shell() -> Option<String> {
     line.rsplit(':').next().filter(|s| s.starts_with('/')).map(str::to_owned)
 }
 
-pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(Engine, Notifier)> {
+/// The folder a shell is in now.
+pub fn folder(shell: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{shell}/cwd")).ok().filter(|folder| folder.is_dir())
+}
+
+/// Start the shell in the folder mterm was started from. The number is the shell's process id.
+pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(Engine, Notifier, u32)> {
     let config = Config {
         scrolling_history: settings::SCROLLBACK,
         // Programs, including ones on servers you connect to, may put text on the clipboard but
@@ -75,13 +82,14 @@ pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(
     }
     let options = tty::Options {
         shell: saved_shell().map(|s| tty::Shell::new(s, Vec::new())),
-        working_directory: env::home_dir(),
+        working_directory: env::current_dir().ok().or_else(env::home_dir),
         env: vars,
         ..tty::Options::default()
     };
     let pty = tty::new(&options, window, 0)?;
+    let shell = pty.child().id();
     let events = EventLoop::new(engine.clone(), listener, pty, false, false)?;
     let notifier = Notifier(events.channel());
     events.spawn();
-    Ok((engine, notifier))
+    Ok((engine, notifier, shell))
 }

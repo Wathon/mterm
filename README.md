@@ -24,7 +24,7 @@ If something looks wrong on Wayland, try X11 mode:
 | Keys | Action |
 |---|---|
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste |
-| Ctrl+Shift+N | New window |
+| Ctrl+Shift+N | New window in the same folder |
 | Double / triple click | Select a word / line |
 | Shift + drag | Select text inside vim, htop and similar |
 

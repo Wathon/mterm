@@ -44,6 +44,7 @@ struct Open {
     surface: softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>,
     engine: Engine,
     shell: Notifier,
+    shell_id: u32,
     metrics: Metrics,
     size: Size,
 }
@@ -288,7 +289,11 @@ impl App {
                 Some('v') => return self.paste(),
                 Some('n') => {
                     if let Ok(program) = std::env::current_exe() {
-                        let _ = std::process::Command::new(program).spawn();
+                        let mut window = std::process::Command::new(program);
+                        if let Some(folder) = shell::folder(open.shell_id) {
+                            window.current_dir(folder);
+                        }
+                        let _ = window.spawn();
                     }
                     return;
                 }
@@ -442,10 +447,10 @@ impl App {
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
         let metrics = self.text.metrics(font_size(&window));
         let size = grid_size(&window, &metrics, window.inner_size());
-        let (engine, shell) = shell::start(self.listener.clone(), size, window_size(size, &metrics))
+        let (engine, shell, shell_id) = shell::start(self.listener.clone(), size, window_size(size, &metrics))
             .map_err(|e| format!("Could not start your shell: {e}"))?;
         self.clipboard = Clipboard::new(&window);
-        self.open = Some(Open { window, surface, engine, shell, metrics, size });
+        self.open = Some(Open { window, surface, engine, shell, shell_id, metrics, size });
         Ok(())
     }
 }
