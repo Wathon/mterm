@@ -56,7 +56,8 @@ struct App {
     mods: ModifiersState,
     mouse: PhysicalPosition<f64>,
     selecting: bool,
-    held: Option<MouseButton>,
+    /// The mouse button being held: 0, 1 or 2 for left, middle or right.
+    held: Option<u8>,
     clicks: (u8, Option<Instant>, Point),
     wheel: f64,
     composing: String,
@@ -317,8 +318,7 @@ impl App {
             return false;
         }
         let (view, _, _) = open.cell_at(self.mouse);
-        let end = if pressed { 'M' } else { 'm' };
-        open.send(format!("\x1b[<{button};{};{}{end}", view.column.0 + 1, view.line + 1).into_bytes());
+        open.send(keys::mouse(button, pressed, self.mods, view.column.0, view.line));
         true
     }
 
@@ -330,7 +330,7 @@ impl App {
             MouseButton::Right => 2,
             _ => return,
         };
-        self.held = pressed.then_some(button);
+        self.held = pressed.then_some(number);
         if !self.selecting && self.report_mouse(number, pressed) {
             return;
         }
@@ -359,14 +359,22 @@ impl App {
                 selection.update(point, side);
             }
             self.dirty = true;
-        } else if before.0 != view && self.held.is_some() && open.mode().intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
-            self.report_mouse(32, true);
+        } else if before.0 != view {
+            let mode = open.mode();
+            // Some programs also want to hear about the mouse while no button is held.
+            if mode.contains(TermMode::MOUSE_MOTION) || self.held.is_some() && mode.contains(TermMode::MOUSE_DRAG) {
+                self.report_mouse(32 + self.held.unwrap_or(3), true);
+            }
         }
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
         let Some(open) = &self.open else { return };
+        let mode = open.mode();
+        let reporting = mode.intersects(TermMode::MOUSE_MODE) && !self.mods.shift_key();
         self.wheel += match delta {
+            // Programs choose for themselves how far one step of the wheel goes.
+            MouseScrollDelta::LineDelta(_, y) if reporting => f64::from(y),
             MouseScrollDelta::LineDelta(_, y) => f64::from(y) * 3.0,
             MouseScrollDelta::PixelDelta(p) => p.y / f64::from(open.metrics.cell_height),
         };
@@ -375,9 +383,10 @@ impl App {
         if lines == 0 {
             return;
         }
-        let mode = open.mode();
-        if mode.intersects(TermMode::MOUSE_MODE) && !self.mods.shift_key() {
-            self.report_mouse(if lines > 0 { 64 } else { 65 }, true);
+        if reporting {
+            for _ in 0..lines.unsigned_abs() {
+                self.report_mouse(if lines > 0 { 64 } else { 65 }, true);
+            }
         } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             let key: &[u8] = if lines > 0 { b"\x1bOA" } else { b"\x1bOB" };
             open.send(key.repeat(lines.unsigned_abs() as usize));

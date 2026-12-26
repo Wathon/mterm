@@ -199,6 +199,14 @@ fn older_codes(press: &Press, app_cursor: bool) -> Option<Vec<u8>> {
     text.map(|t| escaped(t).into_bytes())
 }
 
+/// Tells a program about the mouse. The button is 0 to 2 for left, middle and right, 3 for
+/// none, and 64 or 65 for the wheel. Add 32 while the mouse is moving.
+pub fn mouse(button: u8, pressed: bool, mods: ModifiersState, column: usize, row: usize) -> Vec<u8> {
+    let button = button + 4 * u8::from(mods.shift_key()) + 8 * u8::from(mods.alt_key()) + 16 * u8::from(mods.control_key());
+    let end = if pressed { 'M' } else { 'm' };
+    format!("\x1b[<{button};{};{}{end}", column + 1, row + 1).into_bytes()
+}
+
 /// Make pasted text safe to hand to the shell.
 ///
 /// Hidden control characters in copied text could otherwise press keys for you,
@@ -305,6 +313,14 @@ mod tests {
         assert_eq!(shift_1(all | TermMode::REPORT_ASSOCIATED_TEXT), "\x1b[49:33;2;33u");
         let a = act(Key::Character("a".into()), KeyCode::KeyA, Some("a"), NONE, Action::Press, all | TermMode::REPORT_ASSOCIATED_TEXT);
         assert_eq!(a.unwrap(), "\x1b[97;1;97u");
+    }
+
+    #[test]
+    fn programs_can_see_ctrl_click() {
+        assert_eq!(mouse(0, true, NONE, 11, 4), b"\x1b[<0;12;5M");
+        assert_eq!(mouse(0, true, ModifiersState::CONTROL, 11, 4), b"\x1b[<16;12;5M");
+        assert_eq!(mouse(0, false, ModifiersState::CONTROL, 11, 4), b"\x1b[<16;12;5m");
+        assert_eq!(mouse(32 + 3, true, NONE, 0, 0), b"\x1b[<35;1;1M");
     }
 
     #[test]
