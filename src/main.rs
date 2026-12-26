@@ -533,8 +533,10 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
             WindowEvent::KeyboardInput { event, .. } => self.key(&event),
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
+                // GNOME also sends this, empty, after everything we draw. Drawing again because
+                // of that would go on forever.
+                self.dirty |= text != self.composing;
                 self.composing = text;
-                self.dirty = true;
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 self.composing.clear();
