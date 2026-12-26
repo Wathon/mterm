@@ -28,6 +28,7 @@ use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, W
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::ModifiersState;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
 use crate::clipboard::Clipboard;
@@ -460,6 +461,8 @@ impl App {
     fn open_window(&mut self, events: &ActiveEventLoop) -> Result<(), String> {
         let look = Window::default_attributes()
             .with_title("mterm")
+            // The desktop uses this name to find mterm.desktop, and with it the icon.
+            .with_name("mterm", "mterm")
             .with_inner_size(LogicalSize::new(settings::WINDOW.0, settings::WINDOW.1));
         let window = Rc::new(events.create_window(look).map_err(|e| e.to_string())?);
         window.set_ime_allowed(true);

@@ -6,18 +6,28 @@ lined up. It runs your normal shell. No browser inside.
 ## Install (Ubuntu 24.04 or newer)
 
 ```bash
-sudo apt install git rustup build-essential pkg-config fonts-noto-core
+sudo apt install git rustup build-essential pkg-config fonts-noto-core libxkbcommon-x11-0
 rustup default stable
 git clone https://github.com/Wathon/mterm.git
 cd mterm
-cargo install --path . --locked
-~/.cargo/bin/mterm
+./install.sh
 ```
+
+This adds mterm to your app menu. To update later, run `git pull` and then
+`./install.sh` again. To start it from another terminal, run `~/.cargo/bin/mterm`.
 
 Zsh needs `setopt COMBINING_CHARS` in `~/.zshrc`.
 
 If something looks wrong on Wayland, try X11 mode:
 `WAYLAND_DISPLAY= ~/.cargo/bin/mterm`
+
+To remove mterm:
+
+```bash
+cargo uninstall mterm
+rm ~/.local/share/applications/mterm.desktop
+rm ~/.local/share/icons/hicolor/scalable/apps/mterm.svg
+```
 
 ## Keys
 
@@ -40,6 +50,7 @@ If something looks wrong on Wayland, try X11 mode:
 | `src/clipboard.rs` | Copy and paste on Wayland and X11 |
 | `src/shell.rs` | Starts the shell |
 | `src/main.rs` | The window, mouse and events |
+| `install.sh` | Installs mterm and adds it to the app menu |
 
 Libraries doing the heavy work: `alacritty_terminal` (the terminal engine from
 Alacritty), `harfrust` (font shaping, a Rust port of HarfBuzz), `swash` (letter
