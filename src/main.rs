@@ -4,38 +4,39 @@
 mod burmese;
 mod clipboard;
 mod keys;
+mod pane;
 mod screen;
 mod settings;
 mod shell;
+mod tabs;
 mod text;
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{Event, Notify, OnResize, WindowSize};
-use alacritty_terminal::event_loop::{Msg, Notifier};
+use alacritty_terminal::event::Event;
 use alacritty_terminal::grid::Scroll;
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{ClipboardType, TermMode, viewport_to_point};
-use alacritty_terminal::vte::ansi::{Color, CursorShape as EngineCursor, NamedColor, Rgb};
+use alacritty_terminal::term::{ClipboardType, TermMode};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle};
 use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::platform::x11::ActiveEventLoopExtX11;
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::clipboard::Clipboard;
 use crate::keys::{Action, Press, Shortcut};
-use crate::screen::{Canvas, Cell, CursorShape, Frame, Look};
-use crate::shell::{Engine, Listener, Size};
+use crate::pane::Pane;
+use crate::screen::Canvas;
+use crate::shell::{Listener, Size};
+use crate::tabs::{Area, Direction, Id, Tabs};
 use crate::text::{Metrics, Text};
 
 /// Redraw at most this often, however fast a program prints.
@@ -46,16 +47,28 @@ const CLOSE_AGAIN: Duration = Duration::from_secs(5);
 struct Open {
     window: Rc<Window>,
     surface: softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>,
-    engine: Engine,
-    shell: Notifier,
-    shell_id: u32,
+    /// The window in pixels.
+    size: PhysicalSize<u32>,
     metrics: Metrics,
-    size: Size,
     text_size: f32,
+    tabs: Tabs,
+    /// The panes of all tabs.
+    panes: BTreeMap<Id, Pane>,
+    /// How many panes there have been. A number is never used again, because a closed shell can
+    /// still send a last event.
+    opened: Id,
+}
+
+/// What a mouse button took hold of, if it was not the text in a pane.
+enum Grip {
+    Tab,
+    /// A line between panes, by its number.
+    Line(usize),
 }
 
 struct App {
-    listener: Listener,
+    /// How the shells reach us.
+    proxy: EventLoopProxy<(Id, Event)>,
     text: Text,
     open: Option<Open>,
     clipboard: Clipboard,
@@ -66,6 +79,8 @@ struct App {
     /// Whether any key has moved since the window got the keyboard.
     heard_keys: bool,
     mouse: PhysicalPosition<f64>,
+    pointer: CursorIcon,
+    grip: Option<Grip>,
     selecting: bool,
     /// The mouse button being held: 0, 1 or 2 for left, middle or right.
     held: Option<u8>,
@@ -73,10 +88,12 @@ struct App {
     wheel: f64,
     composing: String,
     focused: bool,
+    /// The pane whose program was last told that it has the keyboard.
+    told: Option<Id>,
     /// A short message for the user, and when to take it away.
     note: Option<(String, Instant)>,
-    /// When the user was last warned that closing would stop a program.
-    warned: Option<Instant>,
+    /// When the user was last warned that closing these panes would stop a program.
+    warned: Option<(Vec<Id>, Instant)>,
     dirty: bool,
     drawn: Instant,
 }
@@ -85,7 +102,7 @@ fn main() {
     let events = EventLoop::with_user_event().build().unwrap_or_else(|e| fail(&format!("Could not open a window: {e}")));
     let text = Text::new().unwrap_or_else(|e| fail(&e));
     let mut app = App {
-        listener: Listener(events.create_proxy()),
+        proxy: events.create_proxy(),
         text,
         open: None,
         clipboard: Clipboard::None,
@@ -93,12 +110,15 @@ fn main() {
         held_before: Vec::new(),
         heard_keys: false,
         mouse: PhysicalPosition::default(),
+        pointer: CursorIcon::Default,
+        grip: None,
         selecting: false,
         held: None,
         clicks: (0, None, Point::default()),
         wheel: 0.0,
         composing: String::new(),
         focused: false,
+        told: None,
         note: None,
         warned: None,
         dirty: true,
@@ -114,160 +134,64 @@ fn fail(message: &str) -> ! {
     std::process::exit(1);
 }
 
-fn padding(window: &Window) -> f32 {
-    (settings::PADDING as f32 * window.scale_factor() as f32).round()
-}
-
-fn font_size(window: &Window, text_size: f32) -> f32 {
-    text_size * window.scale_factor() as f32
-}
-
-fn grid_size(window: &Window, m: &Metrics, area: PhysicalSize<u32>) -> Size {
-    let pad = padding(window) as u32 * 2;
-    Size {
-        columns: (area.width.saturating_sub(pad) / m.cell_width).clamp(2, 1000) as usize,
-        rows: (area.height.saturating_sub(pad) / m.cell_height).clamp(1, 1000) as usize,
-    }
-}
-
-fn window_size(size: Size, m: &Metrics) -> WindowSize {
-    WindowSize {
-        num_cols: size.columns as u16,
-        num_lines: size.rows as u16,
-        cell_width: m.cell_width as u16,
-        cell_height: m.cell_height as u16,
-    }
-}
-
-fn numbered_colour(i: usize) -> u32 {
-    match i {
-        0..16 => settings::PALETTE[i],
-        16..232 => {
-            let level = |v: usize| if v == 0 { 0 } else { 55 + 40 * v as u32 };
-            let i = i - 16;
-            level(i / 36) << 16 | level(i / 6 % 6) << 8 | level(i % 6)
-        }
-        232..256 => (8 + 10 * (i as u32 - 232)) * 0x01_0101,
-        i if i == NamedColor::Background as usize => settings::BACKGROUND,
-        i if i == NamedColor::Cursor as usize => settings::CURSOR,
-        i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
-            dim(settings::PALETTE[i - NamedColor::DimBlack as usize])
-        }
-        i if i == NamedColor::DimForeground as usize => dim(settings::FOREGROUND),
-        _ => settings::FOREGROUND,
-    }
-}
-
-fn dim(c: u32) -> u32 {
-    (c >> 1 & 0x7f7f7f) + (c >> 2 & 0x3f3f3f)
-}
-
-fn pack(c: Rgb) -> u32 {
-    u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b)
-}
-
-fn colour(c: Color, set: &Colors) -> u32 {
-    let i = match c {
-        Color::Spec(rgb) => return pack(rgb),
-        Color::Named(n) => n as usize,
-        Color::Indexed(i) => usize::from(i),
-    };
-    set[i].map_or_else(|| numbered_colour(i), pack)
-}
-
 impl Open {
-    /// Copy what is on screen out of the engine, so the shell is not held up while we draw.
-    fn frame(&self, focused: bool, composing: &str, note: Option<&str>) -> Frame {
-        let term = self.engine.lock();
-        let content = term.renderable_content();
-        let offset = content.display_offset as i32;
-        let mut frame = Frame {
-            columns: self.size.columns,
-            cells: Vec::with_capacity(self.size.columns * self.size.rows),
-            cursor: None,
-            typing_at: None,
-            composing: composing.to_owned(),
-            note: note.map(str::to_owned),
-        };
-        for item in content.display_iter {
-            let (cell, flags) = (item.cell, item.cell.flags);
-            let mut fg = colour(cell.fg, content.colors);
-            let mut bg = colour(cell.bg, content.colors);
-            if flags.contains(Flags::DIM) {
-                fg = dim(fg);
-            }
-            if flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if content.selection.is_some_and(|s| s.contains(item.point)) {
-                bg = settings::SELECTION;
-            }
-            let hidden = flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN);
-            frame.cells.push(Cell {
-                letter: if hidden { ' ' } else { cell.c },
-                marks: if hidden { Vec::new() } else { cell.zerowidth().unwrap_or_default().to_vec() },
-                look: Look {
-                    colour: fg,
-                    bold: flags.contains(Flags::BOLD),
-                    italic: flags.contains(Flags::ITALIC),
-                    underline: flags.intersects(Flags::ALL_UNDERLINES),
-                    strike: flags.contains(Flags::STRIKEOUT),
-                },
-                background: bg,
-                wide: flags.contains(Flags::WIDE_CHAR),
-            });
+    fn padding(&self) -> f32 {
+        (settings::PADDING as f32 * self.window.scale_factor() as f32).round()
+    }
+
+    fn font_size(&self) -> f32 {
+        self.text_size * self.window.scale_factor() as f32
+    }
+
+    /// Where the names of the tabs go, and the room below them for panes. One tab needs no name.
+    fn areas(&self) -> (Area, Area) {
+        let PhysicalSize { width, height } = self.size;
+        let names = if self.tabs.count() > 1 { self.metrics.cell_height + self.padding() as u32 } else { 0 };
+        let names = names.min(height);
+        (Area { x: 0, y: 0, width, height: names }, Area { x: 0, y: names, width, height: height - names })
+    }
+
+    fn room(&self) -> Area {
+        self.areas().1
+    }
+
+    /// How many letters fit in an area.
+    fn grid(&self, area: Area) -> Size {
+        let pad = self.padding() as u32 * 2;
+        Size {
+            columns: (area.width.saturating_sub(pad) / self.metrics.cell_width).clamp(2, 1000) as usize,
+            rows: (area.height.saturating_sub(pad) / self.metrics.cell_height).clamp(1, 1000) as usize,
         }
-        let row = content.cursor.point.line.0 + offset;
-        let shape = match content.cursor.shape {
-            EngineCursor::Hidden => None,
-            _ if !focused => Some(CursorShape::Outline),
-            EngineCursor::Beam => Some(CursorShape::Bar),
-            EngineCursor::Underline => Some(CursorShape::Underline),
-            EngineCursor::HollowBlock => Some(CursorShape::Outline),
-            EngineCursor::Block => Some(CursorShape::Block),
-        };
-        if (0..self.size.rows as i32).contains(&row) {
-            let (col, row) = (content.cursor.point.column.0, row as usize);
-            frame.typing_at = Some((col, row));
-            frame.cursor = shape.map(|shape| (col, row, shape));
+    }
+
+    /// Tell every shell how much room it has now.
+    fn fit(&mut self, new_metrics: bool) {
+        self.size = self.window.inner_size();
+        for (id, area) in self.tabs.all_places(self.room()) {
+            let size = self.grid(area);
+            if let Some(pane) = self.panes.get_mut(&id).filter(|pane| new_metrics || pane.size != size) {
+                pane.resize(size, &self.metrics);
+            }
         }
-        frame
     }
 
-    fn mode(&self) -> TermMode {
-        *self.engine.lock().mode()
-    }
-
-    fn send(&self, bytes: impl Into<std::borrow::Cow<'static, [u8]>>) {
-        self.shell.notify(bytes);
-    }
-
-    /// The cell under the mouse: its place on screen, its place in the history, and which half.
-    fn cell_at(&self, mouse: PhysicalPosition<f64>) -> (Point<usize>, Point, Side) {
-        let pad = f64::from(padding(&self.window));
-        let (x, y) = ((mouse.x - pad).max(0.0), (mouse.y - pad).max(0.0));
-        let cw = f64::from(self.metrics.cell_width);
-        let col = ((x / cw) as usize).min(self.size.columns - 1);
-        let row = ((y / f64::from(self.metrics.cell_height)) as usize).min(self.size.rows - 1);
-        let side = if x - col as f64 * cw > cw / 2.0 { Side::Right } else { Side::Left };
-        let view = Point::new(row, Column(col));
-        let offset = self.engine.lock().grid().display_offset();
-        (view, viewport_to_point(offset, view), side)
+    fn active(&self) -> &Pane {
+        &self.panes[&self.tabs.active()]
     }
 }
 
 impl App {
     fn paste(&mut self) {
-        let Some(open) = &self.open else { return };
+        let Some(pane) = self.open.as_ref().map(Open::active) else { return };
         if let Some(text) = self.clipboard.get() {
-            open.engine.lock().scroll_display(Scroll::Bottom);
-            open.send(keys::clean_paste(&text, open.mode().contains(TermMode::BRACKETED_PASTE)));
+            pane.engine.lock().scroll_display(Scroll::Bottom);
+            pane.send(keys::clean_paste(&text, pane.mode().contains(TermMode::BRACKETED_PASTE)));
         }
     }
 
     fn copy(&mut self) {
-        let Some(open) = &self.open else { return };
-        let text = open.engine.lock().selection_to_string();
+        let Some(pane) = self.open.as_ref().map(Open::active) else { return };
+        let text = pane.engine.lock().selection_to_string();
         if let Some(text) = text.filter(|t| !t.is_empty()) {
             self.clipboard.set(text);
         }
@@ -279,26 +203,94 @@ impl App {
         self.dirty = true;
     }
 
-    /// Close the window. If that would stop a program, warn first and wait for a second try.
-    fn close(&mut self, events: &ActiveEventLoop) {
-        let running = self.open.as_ref().and_then(|open| shell::running(open.shell_id));
-        match running {
-            Some(name) if self.warned.is_none_or(|at| at.elapsed() > CLOSE_AGAIN) => {
-                self.warned = Some(Instant::now());
-                self.show_note(format!("{name} is still running. Close again to stop it."), CLOSE_AGAIN);
+    /// Bring everything in line after a change to the window, its tabs or its panes.
+    fn arrange(&mut self) {
+        let Some(open) = &mut self.open else { return };
+        open.fit(false);
+        open.window.set_title(open.active().title.as_deref().unwrap_or("mterm"));
+        let now = self.focused.then_some(open.tabs.active());
+        if now != self.told {
+            for (id, code) in [(self.told, "\x1b[O"), (now, "\x1b[I")] {
+                if let Some(pane) = id.and_then(|id| open.panes.get(&id)).filter(|pane| pane.mode().contains(TermMode::FOCUS_IN_OUT)) {
+                    pane.send(code.as_bytes());
+                }
             }
-            _ => events.exit(),
+            self.told = now;
+        }
+        self.dirty = true;
+    }
+
+    /// Start a shell in a tab of its own, or in one half of the active pane.
+    fn open_pane(&mut self, split: Option<bool>) {
+        let Some(open) = &mut self.open else { return };
+        let folder = shell::folder(open.active().shell_id);
+        let id = open.opened;
+        open.opened += 1;
+        match split {
+            Some(side_by_side) => open.tabs.split(id, side_by_side),
+            None => open.tabs.add(id),
+        }
+        let area = open.tabs.places(open.room()).into_iter().find(|place| place.0 == id).map_or(open.room(), |place| place.1);
+        let size = open.grid(area);
+        let started = if size.columns < 10 || size.rows < 2 {
+            Err("There is no room for another pane.".to_owned())
+        } else {
+            let listener = Listener { pane: id, to: self.proxy.clone() };
+            Pane::start(listener, size, &open.metrics, folder).map_err(|e| format!("Could not start your shell: {e}"))
+        };
+        match started {
+            Ok(pane) => _ = open.panes.insert(id, pane),
+            Err(note) => {
+                open.tabs.remove(id);
+                self.show_note(note, Duration::from_secs(5));
+            }
+        }
+        self.arrange();
+    }
+
+    /// Close panes. If that would stop a program, warn first and wait for a second try.
+    fn close(&mut self, ids: Vec<Id>, events: &ActiveEventLoop) {
+        let Some(open) = &self.open else { return };
+        let running: Vec<String> = ids.iter().filter_map(|id| shell::running(open.panes.get(id)?.shell_id)).collect();
+        let warned = self.warned.as_ref().is_some_and(|(before, at)| *before == ids && at.elapsed() <= CLOSE_AGAIN);
+        let warning = match &running[..] {
+            [name] if !warned => format!("{name} is still running. Close again to stop it."),
+            [_, _, ..] if !warned => format!("{} programs are still running. Close again to stop them.", running.len()),
+            _ => return self.remove(&ids, events),
+        };
+        self.warned = Some((ids, Instant::now()));
+        self.show_note(warning, CLOSE_AGAIN);
+    }
+
+    fn close_window(&mut self, events: &ActiveEventLoop) {
+        if let Some(open) = &self.open {
+            self.close(open.panes.keys().copied().collect(), events);
         }
     }
 
+    /// Take panes away. The window closes with the last one.
+    fn remove(&mut self, ids: &[Id], events: &ActiveEventLoop) {
+        let Some(open) = &mut self.open else { return };
+        if open.panes.keys().all(|id| ids.contains(id)) {
+            return events.exit();
+        }
+        for id in ids {
+            open.tabs.remove(*id);
+            if let Some(pane) = open.panes.remove(id) {
+                pane.stop();
+            }
+        }
+        self.arrange();
+    }
+
     fn type_text(&mut self, bytes: Vec<u8>) {
-        let Some(open) = &self.open else { return };
+        let Some(pane) = self.open.as_ref().map(Open::active) else { return };
         {
-            let mut term = open.engine.lock();
+            let mut term = pane.engine.lock();
             term.selection = None;
             term.scroll_display(Scroll::Bottom);
         }
-        open.send(bytes);
+        pane.send(bytes);
         self.dirty = true;
     }
 
@@ -306,41 +298,63 @@ impl App {
     fn set_text_size(&mut self, size: f32) {
         let Some(open) = &mut self.open else { return };
         open.text_size = size.clamp(6.0, 72.0);
-        let area = open.window.inner_size();
-        self.resize(area, true);
+        open.metrics = self.text.metrics(open.font_size());
+        open.fit(true);
+        self.dirty = true;
     }
 
     fn run(&mut self, shortcut: Shortcut, events: &ActiveEventLoop) {
-        let Some(open) = &self.open else { return };
-        self.dirty = true;
+        let Some(open) = &mut self.open else { return };
+        let text_size = open.text_size;
         match shortcut {
             Shortcut::Copy => self.copy(),
             Shortcut::Paste => self.paste(),
-            Shortcut::SelectAll => shell::select_all(&mut open.engine.lock()),
-            Shortcut::Clear => shell::clear(&mut open.engine.lock()),
+            Shortcut::SelectAll => shell::select_all(&mut open.active().engine.lock()),
+            Shortcut::Clear => shell::clear(&mut open.active().engine.lock()),
             Shortcut::NewWindow => {
                 if let Ok(program) = std::env::current_exe() {
                     let mut window = std::process::Command::new(program);
-                    if let Some(folder) = shell::folder(open.shell_id) {
+                    if let Some(folder) = shell::folder(open.active().shell_id) {
                         window.current_dir(folder);
                     }
                     let _ = window.spawn();
                 }
             }
-            Shortcut::Close => self.close(events),
+            Shortcut::NewTab => self.open_pane(None),
+            Shortcut::Split { side_by_side } => self.open_pane(Some(side_by_side)),
+            Shortcut::ClosePane => {
+                let pane = open.tabs.active();
+                self.close(vec![pane], events);
+            }
+            Shortcut::CloseTab => {
+                let panes = open.tabs.panes_in(open.tabs.shown());
+                self.close(panes, events);
+            }
+            Shortcut::CloseWindow => self.close_window(events),
+            Shortcut::NextTab { forwards } => open.tabs.next_tab(forwards),
+            Shortcut::Tab(number) => open.tabs.show(number),
+            Shortcut::NextPane { forwards } => open.tabs.next_pane(forwards),
+            Shortcut::Pane(side) => open.tabs.go(side, open.room()),
+            Shortcut::MoveLine(side) => {
+                let across = matches!(side, Direction::Left | Direction::Right);
+                let step = if across { open.metrics.cell_width } else { open.metrics.cell_height };
+                open.tabs.push_line(side, open.room(), step);
+            }
+            Shortcut::CoverPanes => open.tabs.cover(),
             Shortcut::FullScreen => {
                 let full = open.window.fullscreen().is_some();
                 open.window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
             }
-            Shortcut::BiggerText => self.set_text_size(open.text_size + 1.0),
-            Shortcut::SmallerText => self.set_text_size(open.text_size - 1.0),
+            Shortcut::BiggerText => self.set_text_size(text_size + 1.0),
+            Shortcut::SmallerText => self.set_text_size(text_size - 1.0),
             Shortcut::NormalText => self.set_text_size(settings::FONT_SIZE),
-            Shortcut::Scroll(by) => open.engine.lock().scroll_display(by),
+            Shortcut::Scroll(by) => open.active().engine.lock().scroll_display(by),
         }
+        self.arrange();
     }
 
     fn key(&mut self, event: &KeyEvent, events: &ActiveEventLoop) {
-        let Some(open) = &self.open else { return };
+        let Some(pane) = self.open.as_ref().map(Open::active) else { return };
         if !self.composing.is_empty() {
             return;
         }
@@ -358,7 +372,7 @@ impl App {
             action,
         };
         let (mode, selected) = {
-            let term = open.engine.lock();
+            let term = pane.engine.lock();
             (*term.mode(), term.selection.as_ref().is_some_and(|s| !s.is_empty()))
         };
         if let Some(shortcut) = keys::shortcut(&press, mode, selected) {
@@ -368,7 +382,7 @@ impl App {
             return;
         }
         match keys::encode(&press, mode) {
-            Some(bytes) if action == Action::Release => open.send(bytes),
+            Some(bytes) if action == Action::Release => pane.send(bytes),
             Some(bytes) => self.type_text(bytes),
             None => {}
         }
@@ -379,19 +393,57 @@ impl App {
         self.mods.shift_key() || self.mods.alt_key()
     }
 
+    /// The pane under the mouse, and the cell in it: its place on screen, its place in the
+    /// history, and which half.
+    fn under_mouse(&self) -> Option<(Id, Point<usize>, Point, Side)> {
+        let open = self.open.as_ref()?;
+        // While a button is down, the mouse belongs to the pane in which it was pressed.
+        let busy = self.selecting || self.held.is_some();
+        let under = |&(id, area): &(Id, Area)| if busy { id == open.tabs.active() } else { area.contains(self.mouse.x, self.mouse.y) };
+        let (id, area) = open.tabs.places(open.room()).into_iter().find(under)?;
+        let pad = f64::from(open.padding());
+        let (view, point, side) = open.panes[&id].cell_at(self.mouse.x - f64::from(area.x) - pad, self.mouse.y - f64::from(area.y) - pad, &open.metrics);
+        Some((id, view, point, side))
+    }
+
     /// Tell a program such as vim or htop about the mouse.
     fn report_mouse(&self, button: u8, pressed: bool) -> bool {
-        let Some(open) = &self.open else { return false };
-        let mode = open.mode();
+        let (Some(open), Some((id, view, ..))) = (&self.open, self.under_mouse()) else { return false };
+        let mode = open.panes[&id].mode();
         if !mode.intersects(TermMode::MOUSE_MODE) || !mode.contains(TermMode::SGR_MOUSE) || self.own_mouse() {
             return false;
         }
-        let (view, _, _) = open.cell_at(self.mouse);
-        open.send(keys::mouse(button, pressed, self.mods, view.column.0, view.line));
+        open.panes[&id].send(keys::mouse(button, pressed, self.mods, view.column.0, view.line));
         true
     }
 
-    fn mouse_button(&mut self, state: ElementState, button: MouseButton) {
+    /// Use a button on what is not text: the tabs, and the lines between panes. Pressing it in
+    /// a pane gives that pane the keyboard, and the pane then uses the button as well.
+    fn take_hold(&mut self, button: MouseButton, events: &ActiveEventLoop) {
+        let under = self.under_mouse();
+        let Some(open) = &mut self.open else { return };
+        let (names, room) = open.areas();
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        if let Some(tab) = open.tabs.name_places(names).iter().position(|area| area.contains(x, y)) {
+            self.grip = Some(Grip::Tab);
+            if button == MouseButton::Middle {
+                let panes = open.tabs.panes_in(tab);
+                return self.close(panes, events);
+            }
+            open.tabs.show(tab);
+        } else if let Some((line, _)) = open.tabs.line_at(x, y, room) {
+            self.grip = Some(Grip::Line(line));
+            return;
+        } else if let Some((id, ..)) = under.filter(|under| under.0 != open.tabs.active()) {
+            open.tabs.select(id);
+            self.clicks.1 = None;
+        } else {
+            return;
+        }
+        self.arrange();
+    }
+
+    fn mouse_button(&mut self, state: ElementState, button: MouseButton, events: &ActiveEventLoop) {
         let pressed = state == ElementState::Pressed;
         let number = match button {
             MouseButton::Left => 0,
@@ -399,37 +451,60 @@ impl App {
             MouseButton::Right => 2,
             _ => return,
         };
-        self.held = pressed.then_some(number);
-        if !self.selecting && self.report_mouse(number, pressed) {
+        if pressed && self.held.is_none() && !self.selecting {
+            self.take_hold(button, events);
+        }
+        if self.grip.is_some() {
+            self.grip = self.grip.take().filter(|_| pressed);
             return;
         }
-        if button != MouseButton::Left {
+        if pressed {
+            self.held = Some(number);
+        }
+        let used = !self.selecting && self.report_mouse(number, pressed);
+        if !pressed {
+            self.held = None;
+        }
+        if used || button != MouseButton::Left {
             return;
         }
         self.selecting = pressed;
-        let Some(open) = self.open.as_ref().filter(|_| pressed) else { return };
-        let (_, point, side) = open.cell_at(self.mouse);
+        let (Some(open), Some((id, _, point, side)), true) = (&self.open, self.under_mouse(), pressed) else { return };
         let (count, last, at) = self.clicks;
         let again = at == point && last.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
         let count = if again { count % 3 + 1 } else { 1 };
         self.clicks = (count, Some(Instant::now()), point);
         let kind = [SelectionType::Simple, SelectionType::Semantic, SelectionType::Lines][usize::from(count - 1)];
-        open.engine.lock().selection = Some(Selection::new(kind, point, side));
+        open.panes[&id].engine.lock().selection = Some(Selection::new(kind, point, side));
         self.dirty = true;
     }
 
     fn mouse_moved(&mut self, to: PhysicalPosition<f64>) {
-        let Some(open) = &self.open else { return };
-        let before = open.cell_at(self.mouse);
+        let before = self.under_mouse();
         self.mouse = to;
-        let (view, point, side) = open.cell_at(to);
+        let under = self.under_mouse();
+        let Some(open) = &mut self.open else { return };
+        let room = open.room();
+        if let Some(Grip::Line(line)) = self.grip {
+            open.tabs.drag_line(line, (to.x, to.y), room);
+            return self.arrange();
+        }
+        let pointer = match open.tabs.line_at(to.x, to.y, room) {
+            Some((_, true)) => CursorIcon::ColResize,
+            Some((_, false)) => CursorIcon::RowResize,
+            None => CursorIcon::Default,
+        };
+        if pointer != std::mem::replace(&mut self.pointer, pointer) {
+            open.window.set_cursor(pointer);
+        }
+        let Some((id, view, point, side)) = under else { return };
         if self.selecting {
-            if let Some(selection) = &mut open.engine.lock().selection {
+            if let Some(selection) = &mut open.panes[&id].engine.lock().selection {
                 selection.update(point, side);
             }
             self.dirty = true;
-        } else if before.0 != view {
-            let mode = open.mode();
+        } else if before.is_none_or(|before| (before.0, before.1) != (id, view)) {
+            let mode = open.panes[&id].mode();
             // Some programs also want to hear about the mouse while no button is held.
             if mode.contains(TermMode::MOUSE_MOTION) || self.held.is_some() && mode.contains(TermMode::MOUSE_DRAG) {
                 self.report_mouse(32 + self.held.unwrap_or(3), true);
@@ -438,8 +513,9 @@ impl App {
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
-        let Some(open) = &self.open else { return };
-        let mode = open.mode();
+        let (Some(open), Some((id, ..))) = (&self.open, self.under_mouse()) else { return };
+        let pane = &open.panes[&id];
+        let mode = pane.mode();
         let reporting = mode.intersects(TermMode::MOUSE_MODE) && !self.own_mouse();
         self.wheel += match delta {
             // Programs choose for themselves how far one step of the wheel goes.
@@ -458,45 +534,58 @@ impl App {
             }
         } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             let key: &[u8] = if lines > 0 { b"\x1bOA" } else { b"\x1bOB" };
-            open.send(key.repeat(lines.unsigned_abs() as usize));
+            pane.send(key.repeat(lines.unsigned_abs() as usize));
         } else {
-            open.engine.lock().scroll_display(Scroll::Delta(lines));
+            pane.engine.lock().scroll_display(Scroll::Delta(lines));
             self.dirty = true;
         }
-    }
-
-    fn resize(&mut self, area: PhysicalSize<u32>, new_metrics: bool) {
-        let Some(open) = &mut self.open else { return };
-        if new_metrics {
-            open.metrics = self.text.metrics(font_size(&open.window, open.text_size));
-        }
-        let size = grid_size(&open.window, &open.metrics, area);
-        if size != open.size || new_metrics {
-            open.size = size;
-            open.engine.lock().resize(size);
-            open.shell.on_resize(window_size(size, &open.metrics));
-        }
-        self.dirty = true;
     }
 
     fn draw(&mut self) {
         let Some(open) = &mut self.open else { return };
         self.dirty = false;
         self.drawn = Instant::now();
-        let area = open.window.inner_size();
-        let (Some(w), Some(h)) = (NonZeroU32::new(area.width), NonZeroU32::new(area.height)) else { return };
-        let frame = open.frame(self.focused, &self.composing, self.note.as_ref().map(|n| n.0.as_str()));
-        if let Some((col, row)) = frame.typing_at {
-            let pad = padding(&open.window) as u32;
-            let at = PhysicalPosition::new(pad + col as u32 * open.metrics.cell_width, pad + row as u32 * open.metrics.cell_height);
-            open.window.set_ime_cursor_area(at, PhysicalSize::new(open.metrics.cell_width, open.metrics.cell_height));
+        let (names, room) = open.areas();
+        let (Some(w), Some(h)) = (NonZeroU32::new(open.size.width), NonZeroU32::new(open.size.height)) else { return };
+        let (pad, size, active) = (open.padding(), open.font_size(), open.tabs.active());
+        let mut frames = Vec::new();
+        for (id, area) in open.tabs.places(room) {
+            let frame = open.panes[&id].frame(id == active, self.focused, if id == active { &self.composing } else { "" });
+            if let Some((col, row)) = frame.typing_at.filter(|_| id == active) {
+                let (width, height) = (open.metrics.cell_width, open.metrics.cell_height);
+                let at = PhysicalPosition::new(area.x + pad as u32 + col as u32 * width, area.y + pad as u32 + row as u32 * height);
+                open.window.set_ime_cursor_area(at, PhysicalSize::new(width, height));
+            }
+            frames.push((area, frame));
         }
+        let edges = if open.tabs.covering() { room.outline().to_vec() } else { open.tabs.lines(room).into_iter().map(|line| line.0).collect() };
+        let tabs: Vec<(Area, Id)> = open.tabs.name_places(names).into_iter().zip(open.tabs.names()).collect();
+
         if open.surface.resize(w, h).is_err() {
             return;
         }
         let Ok(mut buffer) = open.surface.buffer_mut() else { return };
-        let mut canvas = Canvas { pixels: &mut buffer, width: area.width as usize, height: area.height as usize };
-        screen::draw(&mut canvas, &mut self.text, &open.metrics, font_size(&open.window, open.text_size), padding(&open.window), &frame);
+        let mut canvas = Canvas { pixels: &mut buffer, window_width: open.size.width as usize, area: room };
+        for (area, frame) in &frames {
+            canvas.area = *area;
+            canvas.clear(settings::BACKGROUND);
+            screen::draw(&mut canvas, &mut self.text, &open.metrics, size, (pad, pad), frame);
+        }
+        for edge in edges {
+            canvas.area = edge;
+            canvas.clear(settings::LINE);
+        }
+        if names.height > 0 {
+            for (number, (area, id)) in tabs.into_iter().enumerate() {
+                canvas.area = area;
+                let name = format!("{} {}", number + 1, open.panes[&id].name());
+                screen::draw_tab(&mut canvas, &mut self.text, &open.metrics, size, pad, &name, number == open.tabs.shown());
+            }
+        }
+        if let Some((note, _)) = &self.note {
+            canvas.area = room;
+            screen::draw_note(&mut canvas, &mut self.text, &open.metrics, size, pad, note);
+        }
         open.window.pre_present_notify();
         let _ = buffer.present();
     }
@@ -511,17 +600,19 @@ impl App {
         window.set_ime_allowed(true);
         let context = softbuffer::Context::new(events.owned_display_handle()).map_err(|e| e.to_string())?;
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
-        let metrics = self.text.metrics(font_size(&window, settings::FONT_SIZE));
-        let size = grid_size(&window, &metrics, window.inner_size());
-        let (engine, shell, shell_id) = shell::start(self.listener.clone(), size, window_size(size, &metrics))
-            .map_err(|e| format!("Could not start your shell: {e}"))?;
         self.clipboard = Clipboard::new(&window);
-        self.open = Some(Open { window, surface, engine, shell, shell_id, metrics, size, text_size: settings::FONT_SIZE });
+        let metrics = self.text.metrics(settings::FONT_SIZE * window.scale_factor() as f32);
+        let (size, text_size) = (window.inner_size(), settings::FONT_SIZE);
+        let mut open = Open { window, surface, size, metrics, text_size, tabs: Tabs::new(0), panes: BTreeMap::new(), opened: 1 };
+        let listener = Listener { pane: 0, to: self.proxy.clone() };
+        let pane = Pane::start(listener, open.grid(open.room()), &open.metrics, None).map_err(|e| format!("Could not start your shell: {e}"))?;
+        open.panes.insert(0, pane);
+        self.open = Some(open);
         Ok(())
     }
 }
 
-impl ApplicationHandler<Event> for App {
+impl ApplicationHandler<(Id, Event)> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.open.is_none() {
             if let Err(e) = self.open_window(events) {
@@ -530,50 +621,51 @@ impl ApplicationHandler<Event> for App {
         }
     }
 
-    fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
-        let Some(open) = &self.open else { return };
+    fn user_event(&mut self, events: &ActiveEventLoop, (id, event): (Id, Event)) {
+        let Some(open) = &mut self.open else { return };
+        // A pane that was just closed can still have something to say.
+        let Some(pane) = open.panes.get_mut(&id) else { return };
         match event {
-            Event::Wakeup => self.dirty = true,
-            Event::PtyWrite(text) => open.send(text.into_bytes()),
-            Event::ColorRequest(i, reply) => {
-                let c = open.engine.lock().colors()[i].map_or_else(|| numbered_colour(i), pack);
-                open.send(reply(Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 }).into_bytes());
-            }
-            Event::TextAreaSizeRequest(reply) => open.send(reply(window_size(open.size, &open.metrics)).into_bytes()),
+            Event::Wakeup => self.dirty |= open.tabs.places(Area::default()).iter().any(|place| place.0 == id),
+            Event::PtyWrite(text) => pane.send(text.into_bytes()),
+            Event::ColorRequest(i, reply) => pane.send(reply(pane.colour(i)).into_bytes()),
+            Event::TextAreaSizeRequest(reply) => pane.send(reply(pane::window_size(pane.size, &open.metrics)).into_bytes()),
             Event::Title(title) => {
                 let title: String = title.chars().filter(|c| !c.is_control()).take(200).collect();
-                open.window.set_title(&title);
+                pane.title = Some(title).filter(|title| !title.trim().is_empty());
+                self.arrange();
             }
-            Event::ResetTitle => open.window.set_title("mterm"),
-            // The note is there so that a program cannot do this without you noticing.
-            Event::ClipboardStore(ClipboardType::Clipboard, text) if self.focused && !text.is_empty() => {
+            Event::ResetTitle => {
+                pane.title = None;
+                self.arrange();
+            }
+            // Only where you are typing, and with a note, so that a program cannot do this
+            // without you noticing.
+            Event::ClipboardStore(ClipboardType::Clipboard, text) if self.focused && id == open.tabs.active() && !text.is_empty() => {
                 let count = text.chars().count();
                 self.clipboard.set(text);
                 self.show_note(format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), Duration::from_secs(2));
             }
-            Event::Exit | Event::ChildExit(_) => events.exit(),
+            Event::Exit | Event::ChildExit(_) => self.remove(&[id], events),
             _ => {}
         }
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => self.close(events),
+            WindowEvent::CloseRequested => self.close_window(events),
             WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::Resized(area) => self.resize(area, false),
+            WindowEvent::Resized(_) => self.arrange(),
             WindowEvent::ScaleFactorChanged { .. } => {
-                if let Some(area) = self.open.as_ref().map(|o| o.window.inner_size()) {
-                    self.resize(area, true);
+                if let Some(size) = self.open.as_ref().map(|open| open.text_size) {
+                    self.set_text_size(size);
                 }
             }
             WindowEvent::Focused(on) => {
                 self.focused = on;
                 self.held_before.clear();
                 self.heard_keys = false;
-                self.dirty = true;
-                if let Some(open) = self.open.as_ref().filter(|o| o.mode().contains(TermMode::FOCUS_IN_OUT)) {
-                    open.send(if on { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
-                }
+                self.arrange();
             }
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
@@ -603,7 +695,7 @@ impl ApplicationHandler<Event> for App {
                 self.type_text(text.into_bytes());
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
-            WindowEvent::MouseInput { state, button, .. } => self.mouse_button(state, button),
+            WindowEvent::MouseInput { state, button, .. } => self.mouse_button(state, button, events),
             WindowEvent::MouseWheel { delta, .. } => self.scroll(delta),
             _ => {}
         }
@@ -628,7 +720,7 @@ impl ApplicationHandler<Event> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.clipboard = Clipboard::None;
         if let Some(open) = &self.open {
-            let _ = open.shell.0.send(Msg::Shutdown);
+            open.panes.values().for_each(Pane::stop);
         }
     }
 }

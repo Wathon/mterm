@@ -24,6 +24,7 @@ If something looks wrong on Wayland, try X11 mode:
 To remove mterm:
 
 ```bash
+./gnome-keys.sh undo  # only if you ran gnome-keys.sh before
 cargo uninstall mterm
 rm ~/.local/share/applications/mterm.desktop
 rm ~/.local/share/icons/hicolor/scalable/apps/mterm.svg
@@ -31,7 +32,30 @@ rm ~/.local/share/icons/hicolor/scalable/apps/mterm.svg
 
 ## Keys
 
-These are iTerm2's shortcuts, with the Win key in place of ⌘. Ctrl+Shift works too.
+These are iTerm2's shortcuts, with the Win key in place of ⌘. The keys under "Or"
+do the same.
+
+### Tabs and panes
+
+| Keys | Or | Action |
+|---|---|---|
+| Win+T | Ctrl+Shift+T | New tab |
+| Win+D * | Ctrl+Shift+D | New pane on the right |
+| Win+Shift+D | | New pane below |
+| Win+Shift+] / [ | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Win+1 to 9 * | Click the tab | Go to that tab |
+| Win+] / [ | Ctrl+Shift+] / [ | Next / previous pane |
+| Win+Alt+arrows * | Click the pane | Go to the pane on that side |
+| Win+Ctrl+arrows | Drag the line | Move the line between panes |
+| Win+Shift+Enter | | Show only this pane, and then all of them again |
+| Win+W | Ctrl+Shift+W | Close the pane |
+| Win+Alt+W | Middle-click the tab | Close the tab |
+| Win+Shift+W | | Close the window |
+| Win+N * | Ctrl+Shift+N | New window |
+
+New tabs, panes and windows open in the folder you are in.
+
+### Text
 
 | Keys | Or | Action |
 |---|---|---|
@@ -39,8 +63,6 @@ These are iTerm2's shortcuts, with the Win key in place of ⌘. Ctrl+Shift works
 | Win+V * | Ctrl+Shift+V | Paste |
 | Win+A * | Ctrl+Shift+A | Select everything, with the history |
 | Win+K | Ctrl+Shift+K | Clear the screen and the history |
-| Win+N * | Ctrl+Shift+N | New window in the same folder |
-| Win+W | Ctrl+Shift+W | Close the window |
 | Win+Enter | Ctrl+Shift+Enter | Full screen, and back |
 | Win++ | Ctrl++ | Bigger text |
 | Win+- | Ctrl+- | Smaller text |
@@ -51,19 +73,17 @@ These are iTerm2's shortcuts, with the Win key in place of ⌘. Ctrl+Shift works
 | Double / triple click | | Select a word / line |
 | Alt + drag | Shift + drag | Select text inside vim, htop and similar |
 
+### Keys that GNOME takes
+
 GNOME takes the keys marked * before mterm can see them. To give them to mterm:
 
 ```bash
-gsettings set org.gnome.shell.keybindings toggle-message-tray "['<Super>m']"
-gsettings set org.gnome.shell.keybindings focus-active-notification "[]"
-gsettings set org.gnome.shell.keybindings toggle-application-view "[]"
-gsettings set org.gnome.shell.extensions.dash-to-dock app-hotkey-10 "[]"  # Ubuntu's dock
+./gnome-keys.sh
 ```
 
-This changes the whole desktop. Win+M still opens your notifications, and pressing
-Win twice quickly still shows all apps. To undo a line, use `gsettings reset` and
-leave out the last part, for example
-`gsettings reset org.gnome.shell.keybindings toggle-message-tray`.
+This changes the whole desktop: Win+1 to 9 no longer open apps from the dock. You can
+still use Win+M for notifications, Win twice for all apps, Ctrl+Win+D for the desktop,
+and Ctrl+Alt+← / → for workspaces. `./gnome-keys.sh undo` gives all keys back to GNOME.
 
 GNOME also moves windows with Win and the arrows, so scrolling uses Ctrl+Shift.
 Ctrl+Shift+- is left alone because it means "undo" in Claude Code and in shells.
@@ -76,12 +96,15 @@ Programs that fill the screen, such as vim, get the scrolling keys themselves.
 | `src/settings.rs` | Fonts, sizes and colours. Start here, then install again. |
 | `src/burmese.rs` | Finds Burmese phrases and fits them to their columns |
 | `src/text.rs` | Finds fonts, shapes text, turns letters into pixels |
-| `src/screen.rs` | Draws the whole window |
+| `src/screen.rs` | Draws panes, tabs and messages |
+| `src/tabs.rs` | The tabs, and where the panes in each of them go |
+| `src/pane.rs` | One pane: a shell and what it shows |
 | `src/keys.rs` | The shortcuts. Turns other keys into bytes, and cleans pasted text |
 | `src/clipboard.rs` | Copy and paste on Wayland and X11 |
 | `src/shell.rs` | Starts the shell |
 | `src/main.rs` | The window, mouse and events |
 | `install.sh` | Installs mterm and adds it to the app menu |
+| `gnome-keys.sh` | Gives mterm the Win keys that GNOME uses |
 
 Libraries doing the heavy work: `alacritty_terminal` (the terminal engine from
 Alacritty), `harfrust` (font shaping, a Rust port of HarfBuzz), `swash` (letter
@@ -92,8 +115,8 @@ drawing), `winit` and `softbuffer` (the window).
 - All of this project's own code is safe Rust, except one line in
   `clipboard.rs`. The libraries contain some unsafe code of their own.
 - Programs in the terminal, including ones on servers you connect to, can put
-  text on your clipboard, but only while the window is focused, and mterm shows a
-  note each time. They cannot ask mterm what is on it.
+  text on your clipboard, but only from the pane you are typing in, and mterm shows
+  a note each time. They cannot ask mterm what is on it.
 - Hidden control characters are removed from pasted text, so a paste cannot
   press keys or run a command by itself in shells that support safe pasting
   (zsh and bash do).
@@ -115,9 +138,9 @@ that is no longer maintained.
 - A long Burmese word can split in the middle of a syllable at the right edge.
 - Long phrases are squeezed to roughly 80-85% width, and short ones may be
   widened by up to 15% (`MAX_STRETCH`).
-- No tabs, search or clickable links yet.
+- No search or clickable links yet.
 - Drawing uses the processor, not the graphics card.
 - Programs that count Burmese differently from Linux will put the cursor in the
   wrong place.
 
-`cargo test` checks the fitting, keyboard and paste rules.
+`cargo test` checks the fitting, keyboard, paste, tab and pane rules.

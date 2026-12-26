@@ -18,13 +18,18 @@ use alacritty_terminal::vte::ansi::{ClearMode, Handler};
 use winit::event_loop::EventLoopProxy;
 
 use crate::settings;
+use crate::tabs::Id;
 
+/// Passes on what happens in one pane.
 #[derive(Clone)]
-pub struct Listener(pub EventLoopProxy<Event>);
+pub struct Listener {
+    pub pane: Id,
+    pub to: EventLoopProxy<(Id, Event)>,
+}
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
-        let _ = self.0.send_event(event);
+        let _ = self.to.send_event((self.pane, event));
     }
 }
 
@@ -106,12 +111,13 @@ fn front_group(stat: &str) -> Option<&str> {
     (front != own && front != "-1").then_some(front)
 }
 
-/// Start the shell in the folder mterm was started from. The number is the shell's process id.
-pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(Engine, Notifier, u32)> {
+/// Start the shell in a folder, or else where mterm was started. The number is the shell's
+/// process id.
+pub fn start(listener: Listener, size: Size, window: WindowSize, folder: Option<PathBuf>) -> io::Result<(Engine, Notifier, u32)> {
     let config = Config {
         scrolling_history: settings::SCROLLBACK,
         // Programs, including ones on servers you connect to, may put text on the clipboard but
-        // not read it. `App::user_event` allows this only while the window is focused.
+        // not read it. `App::user_event` allows this only in the pane that has the keyboard.
         osc52: Osc52::OnlyCopy,
         kitty_keyboard: true,
         ..Config::default()
@@ -131,7 +137,7 @@ pub fn start(listener: Listener, size: Size, window: WindowSize) -> io::Result<(
     }
     let options = tty::Options {
         shell: saved_shell().map(|s| tty::Shell::new(s, Vec::new())),
-        working_directory: env::current_dir().ok().or_else(env::home_dir),
+        working_directory: folder.or_else(|| env::current_dir().ok()).or_else(env::home_dir),
         env: vars,
         ..tty::Options::default()
     };

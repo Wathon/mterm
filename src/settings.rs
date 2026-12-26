@@ -21,6 +21,12 @@ pub const BACKGROUND: u32 = 0x282c34;
 pub const FOREGROUND: u32 = 0xffffff;
 pub const CURSOR: u32 = 0xffffff;
 pub const SELECTION: u32 = 0x4b5263;
+/// Behind the names of the tabs you do not see.
+pub const TABS: u32 = 0x1d2026;
+/// Between panes, and between tabs.
+pub const LINE: u32 = 0x4b5263;
+/// How much text fades in the panes you are not typing in, from 0 to 255.
+pub const FADE: u32 = 90;
 /// Behind short messages from mterm, such as "Copied 12 characters".
 pub const NOTE: u32 = 0xf0c674;
 /// Black, red, green, yellow, blue, magenta, cyan, white, then the bright ones.

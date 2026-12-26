@@ -4,6 +4,8 @@ use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
+use crate::tabs::Direction;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Press,
@@ -30,7 +32,22 @@ pub enum Shortcut {
     SelectAll,
     Clear,
     NewWindow,
-    Close,
+    NewTab,
+    /// Cut the pane in two. The new one goes beside it, or below it.
+    Split { side_by_side: bool },
+    ClosePane,
+    CloseTab,
+    CloseWindow,
+    NextTab { forwards: bool },
+    /// Go to a tab by its number. The first is 0.
+    Tab(usize),
+    NextPane { forwards: bool },
+    /// Go to the pane on that side.
+    Pane(Direction),
+    /// Move the line beside the pane.
+    MoveLine(Direction),
+    /// Let the pane cover the others in its tab, or show them again.
+    CoverPanes,
     FullScreen,
     BiggerText,
     SmallerText,
@@ -42,21 +59,36 @@ impl Shortcut {
     /// Whether to do it again and again while the key is held. Closing must not repeat: it
     /// would answer its own warning about a running program.
     pub fn repeats(self) -> bool {
-        matches!(self, Self::Paste | Self::BiggerText | Self::SmallerText | Self::Scroll(_))
+        matches!(self, Self::Paste | Self::BiggerText | Self::SmallerText | Self::Scroll(_) | Self::MoveLine(_))
     }
 }
 
 /// mterm's own shortcuts. They are iTerm2's, with the Win key in place of the Mac's Command key.
-/// Desktops keep some Win keys for themselves, so Ctrl+Shift does the same.
+/// Desktops keep some Win keys for themselves, so Ctrl+Shift does the same where it can.
 /// `selected` says whether any text is selected in mterm.
 pub fn shortcut(press: &Press, mode: TermMode, selected: bool) -> Option<Shortcut> {
     let ctrl = press.mods == ModifiersState::CONTROL;
     let shift = press.mods == ModifiersState::SHIFT;
+    let ctrl_shift = press.mods == ModifiersState::CONTROL | ModifiersState::SHIFT;
     let win = press.mods == ModifiersState::SUPER;
-    let command = win || press.mods == ModifiersState::CONTROL | ModifiersState::SHIFT;
+    let win_shift = press.mods == ModifiersState::SUPER | ModifiersState::SHIFT;
+    let win_alt = press.mods == ModifiersState::SUPER | ModifiersState::ALT;
+    let win_ctrl = press.mods == ModifiersState::SUPER | ModifiersState::CONTROL;
+    let command = win || ctrl_shift;
 
     if let Key::Named(named) = press.key {
+        let side = match named {
+            NamedKey::ArrowLeft => Some(Direction::Left),
+            NamedKey::ArrowRight => Some(Direction::Right),
+            NamedKey::ArrowUp => Some(Direction::Up),
+            NamedKey::ArrowDown => Some(Direction::Down),
+            _ => None,
+        };
         let scroll = match named {
+            _ if win_alt && side.is_some() => return side.map(Shortcut::Pane),
+            _ if win_ctrl && side.is_some() => return side.map(Shortcut::MoveLine),
+            NamedKey::Tab if ctrl || ctrl_shift => return Some(Shortcut::NextTab { forwards: ctrl }),
+            NamedKey::Enter if win_shift => return Some(Shortcut::CoverPanes),
             NamedKey::Enter if command => return Some(Shortcut::FullScreen),
             NamedKey::PageUp if command || shift => Scroll::PageUp,
             NamedKey::PageDown if command || shift => Scroll::PageDown,
@@ -78,9 +110,17 @@ pub fn shortcut(press: &Press, mode: TermMode, selected: bool) -> Option<Shortcu
         'a' if command => Shortcut::SelectAll,
         'k' if command => Shortcut::Clear,
         'n' if command => Shortcut::NewWindow,
-        'w' if command => Shortcut::Close,
+        't' if command => Shortcut::NewTab,
+        'd' if command || win_shift => Shortcut::Split { side_by_side: command },
+        'w' if command => Shortcut::ClosePane,
+        'w' if win_alt => Shortcut::CloseTab,
+        'w' if win_shift => Shortcut::CloseWindow,
+        c @ ('[' | ']') if win_shift => Shortcut::NextTab { forwards: c == ']' },
+        c @ ('[' | ']') if command => Shortcut::NextPane { forwards: c == ']' },
+        // Not Ctrl+Shift, because vim uses Ctrl+Shift+6.
+        c @ '1'..='9' if win => Shortcut::Tab(c as usize - '1' as usize),
         // Win+Shift too, because most keyboards need Shift to type a plus.
-        '=' | '+' if command || ctrl || press.mods == ModifiersState::SUPER | ModifiersState::SHIFT => Shortcut::BiggerText,
+        '=' | '+' if command || ctrl || win_shift => Shortcut::BiggerText,
         // Not Ctrl+Shift+-, which is "undo" in Claude Code and in shells.
         '-' if win || ctrl => Shortcut::SmallerText,
         '0' if command || ctrl => Shortcut::NormalText,
@@ -403,7 +443,9 @@ mod tests {
         use KeyCode::*;
         let keys = [
             ("c", "ခ", KeyC, "Copy"), ("v", "လ", KeyV, "Paste"), ("a", "ေ", KeyA, "SelectAll"), ("k", "ု", KeyK, "Clear"),
-            ("n", "ည", KeyN, "NewWindow"), ("w", "တ", KeyW, "Close"), ("=", "=", Equal, "BiggerText"), ("0", "၀", Digit0, "NormalText"),
+            ("n", "ည", KeyN, "NewWindow"), ("w", "တ", KeyW, "ClosePane"), ("=", "=", Equal, "BiggerText"), ("0", "၀", Digit0, "NormalText"),
+            ("t", "အ", KeyT, "NewTab"), ("d", "ိ", KeyD, "Split { side_by_side: true }"),
+            ("[", "ဟ", BracketLeft, "NextPane { forwards: false }"), ("]", "ဩ", BracketRight, "NextPane { forwards: true }"),
         ];
         for mods in [WIN, BOTH] {
             for (english, burmese, code, does) in keys {
@@ -421,11 +463,40 @@ mod tests {
     }
 
     #[test]
+    fn tabs_and_panes_have_the_keys_of_iterm2() {
+        use KeyCode::*;
+        let (win_shift, win_alt, win_ctrl) = (WIN | ModifiersState::SHIFT, WIN | ModifiersState::ALT, WIN | ModifiersState::CONTROL);
+        for (english, burmese, code, mods, does) in [
+            ("d", "ိ", KeyD, win_shift, "Split { side_by_side: false }"),
+            ("w", "တ", KeyW, win_alt, "CloseTab"), ("w", "တ", KeyW, win_shift, "CloseWindow"),
+            ("[", "ဟ", BracketLeft, win_shift, "NextTab { forwards: false }"), ("]", "ဩ", BracketRight, win_shift, "NextTab { forwards: true }"),
+            ("1", "၁", Digit1, WIN, "Tab(0)"), ("9", "၉", Digit9, WIN, "Tab(8)"),
+        ] {
+            for typed in [english, burmese] {
+                assert_eq!(own(Key::Character(typed.into()), code, mods, TermMode::ALT_SCREEN, false), does);
+            }
+        }
+        for (named, code, mods, does) in [
+            (NamedKey::Tab, Tab, ModifiersState::CONTROL, "NextTab { forwards: true }"), (NamedKey::Tab, Tab, BOTH, "NextTab { forwards: false }"),
+            (NamedKey::ArrowLeft, ArrowLeft, win_alt, "Pane(Left)"), (NamedKey::ArrowDown, ArrowDown, win_alt, "Pane(Down)"),
+            (NamedKey::ArrowRight, ArrowRight, win_ctrl, "MoveLine(Right)"), (NamedKey::ArrowUp, ArrowUp, win_ctrl, "MoveLine(Up)"),
+            (NamedKey::Enter, Enter, win_shift, "CoverPanes"),
+            // These belong to programs, also when they fill the screen.
+            (NamedKey::Tab, Tab, NONE, ""), (NamedKey::Tab, Tab, ModifiersState::SHIFT, ""),
+            (NamedKey::ArrowLeft, ArrowLeft, ModifiersState::ALT, ""), (NamedKey::ArrowLeft, ArrowLeft, ModifiersState::CONTROL, ""),
+            (NamedKey::ArrowLeft, ArrowLeft, BOTH, ""), (NamedKey::Enter, Enter, ModifiersState::ALT, ""),
+        ] {
+            assert_eq!(own(Key::Named(named), code, mods, TermMode::ALT_SCREEN, false), does);
+        }
+        assert_eq!(own(Key::Character("^".into()), Digit6, BOTH, TermMode::empty(), false), "", "this is vim's");
+    }
+
+    #[test]
     fn the_win_key_never_types() {
-        let win_t = |mode| act(Key::Character("t".into()), KeyCode::KeyT, Some("t"), WIN, Action::Press, mode);
-        assert_eq!(own(Key::Character("t".into()), KeyCode::KeyT, WIN, TermMode::empty(), false), "");
-        assert_eq!(win_t(TermMode::empty()), None);
-        assert_eq!(win_t(NEWER).unwrap(), "\x1b[116;9u", "Claude Code can still use it");
+        let win_j = |mode| act(Key::Character("j".into()), KeyCode::KeyJ, Some("j"), WIN, Action::Press, mode);
+        assert_eq!(own(Key::Character("j".into()), KeyCode::KeyJ, WIN, TermMode::empty(), false), "");
+        assert_eq!(win_j(TermMode::empty()), None);
+        assert_eq!(win_j(NEWER).unwrap(), "\x1b[106;9u", "Claude Code can still use it");
         assert_eq!(act(Key::Named(NamedKey::Backspace), KeyCode::Backspace, None, WIN, Action::Press, TermMode::empty()), None);
     }
 
@@ -433,7 +504,7 @@ mod tests {
     fn programs_keep_the_keys_they_need() {
         use KeyCode::*;
         let ctrl = ModifiersState::CONTROL;
-        for (typed, code) in [("c", KeyC), ("v", KeyV), ("a", KeyA), ("k", KeyK), ("n", KeyN), ("w", KeyW)] {
+        for (typed, code) in [("c", KeyC), ("v", KeyV), ("a", KeyA), ("k", KeyK), ("n", KeyN), ("w", KeyW), ("t", KeyT), ("d", KeyD), ("[", BracketLeft)] {
             assert_eq!(own(Key::Character(typed.into()), code, ctrl, TermMode::empty(), true), "");
             assert_eq!(own(Key::Character(typed.into()), code, BOTH | ModifiersState::ALT, TermMode::empty(), true), "");
         }
@@ -474,9 +545,12 @@ mod tests {
     }
 
     #[test]
-    fn a_held_key_does_not_close_the_window() {
-        assert!(!Shortcut::Close.repeats() && !Shortcut::NewWindow.repeats() && !Shortcut::FullScreen.repeats());
-        assert!(Shortcut::Scroll(Scroll::PageUp).repeats() && Shortcut::BiggerText.repeats());
+    fn a_held_key_opens_or_closes_one_thing_only() {
+        use Shortcut::*;
+        for once in [ClosePane, CloseTab, CloseWindow, NewWindow, NewTab, Split { side_by_side: true }, NextTab { forwards: true }, CoverPanes, FullScreen] {
+            assert!(!once.repeats(), "{once:?}");
+        }
+        assert!(Scroll(super::Scroll::PageUp).repeats() && BiggerText.repeats() && MoveLine(Direction::Up).repeats());
     }
 
     #[test]

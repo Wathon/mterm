@@ -1,9 +1,11 @@
-//! Draws the terminal's contents into a window-sized block of pixels.
+//! Draws panes, tabs and messages into a window-sized block of pixels.
 
 use swash::scale::image::Content;
+use unicode_width::UnicodeWidthChar;
 
 use crate::burmese::{fit_scale, phrases};
 use crate::settings;
+use crate::tabs::Area;
 use crate::text::{Metrics, Shaped, Text};
 
 /// How a cell's text looks. Cells with the same look can be drawn together.
@@ -43,17 +45,17 @@ pub struct Frame {
     pub typing_at: Option<(usize, usize)>,
     /// Text still being composed by the keyboard's input method.
     pub composing: String,
-    /// A short message from mterm itself, shown in the top right corner.
-    pub note: Option<String>,
 }
 
+/// A part of the window to draw in. Nothing can be drawn outside it.
 pub struct Canvas<'a> {
+    /// The pixels of the whole window.
     pub pixels: &'a mut [u32],
-    pub width: usize,
-    pub height: usize,
+    pub window_width: usize,
+    pub area: Area,
 }
 
-fn mix(under: u32, over: u32, alpha: u32) -> u32 {
+pub fn mix(under: u32, over: u32, alpha: u32) -> u32 {
     let part = |shift: u32| {
         let (u, o) = ((under >> shift) & 255, (over >> shift) & 255);
         ((u * (255 - alpha) + o * alpha + 127) / 255) << shift
@@ -62,12 +64,22 @@ fn mix(under: u32, over: u32, alpha: u32) -> u32 {
 }
 
 impl Canvas<'_> {
+    /// One row of pixels in the area.
+    fn row(&mut self, y: usize) -> &mut [u32] {
+        let start = (self.area.y as usize + y) * self.window_width + self.area.x as usize;
+        &mut self.pixels[start..start + self.area.width as usize]
+    }
+
+    pub fn clear(&mut self, colour: u32) {
+        (0..self.area.height as usize).for_each(|y| self.row(y).fill(colour));
+    }
+
     fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, colour: u32) {
-        let clamp = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
-        let (x0, x1) = (clamp(x, self.width), clamp(x + w, self.width));
-        for row in clamp(y, self.height)..clamp(y + h, self.height) {
+        let clamp = |v: f32, max: u32| (v.round().max(0.0) as usize).min(max as usize);
+        let (x0, x1) = (clamp(x, self.area.width), clamp(x + w, self.area.width));
+        for row in clamp(y, self.area.height)..clamp(y + h, self.area.height) {
             if x0 < x1 {
-                self.pixels[row * self.width + x0..row * self.width + x1].fill(colour);
+                self.row(row)[x0..x1].fill(colour);
             }
         }
     }
@@ -77,16 +89,17 @@ impl Canvas<'_> {
         let step = if image.content == Content::Color { 4 } else { 1 };
         for row in 0..place.height as i32 {
             let py = y - place.top + row;
-            if py < 0 || py >= self.height as i32 {
+            if py < 0 || py >= self.area.height as i32 {
                 continue;
             }
+            let line = self.row(py as usize);
             for col in 0..place.width as i32 {
                 let px = x + place.left + col;
-                if px < 0 || px >= self.width as i32 {
+                if px < 0 || px >= line.len() as i32 {
                     continue;
                 }
                 let from = (row as usize * place.width as usize + col as usize) * step;
-                let to = &mut self.pixels[py as usize * self.width + px as usize];
+                let to = &mut line[px as usize];
                 if step == 4 {
                     let [r, g, b, a] = [0, 1, 2, 3].map(|i| u32::from(image.data[from + i]));
                     *to = mix(*to, r << 16 | g << 8 | b, a);
@@ -150,8 +163,8 @@ fn symbol_fit(c: char, columns: f32, wide: bool, blank_after: bool) -> f32 {
     if columns > room + 0.1 { room / columns } else { 1.0 }
 }
 
-pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, padding: f32, frame: &Frame) {
-    canvas.pixels.fill(settings::BACKGROUND);
+/// Draw letters over what is there. The first one goes to `corner`.
+pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, corner: (f32, f32), frame: &Frame) {
     if frame.columns == 0 {
         return;
     }
@@ -159,8 +172,8 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, paddin
     let burmese_size = size * settings::BURMESE_SIZE;
 
     for (row, cells) in frame.cells.chunks(frame.columns).enumerate() {
-        let top = padding + row as f32 * ch;
-        let x_of = |col: usize| padding + col as f32 * cw;
+        let top = corner.1 + row as f32 * ch;
+        let x_of = |col: usize| corner.0 + col as f32 * cw;
         for (col, cell) in cells.iter().enumerate().filter(|(_, c)| c.background != settings::BACKGROUND) {
             canvas.fill(x_of(col), top, cw, ch, cell.background);
         }
@@ -236,15 +249,49 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, paddin
             painter.lines(x_of(col), baseline, width, look);
         }
     }
+}
 
-    if let Some(note) = &frame.note {
-        let look = Look { colour: settings::BACKGROUND, ..Look::default() };
-        let shaped = text.shape(note, false);
-        let width = shaped.width * size + cw * 2.0;
-        let x = canvas.width as f32 - padding - width;
-        canvas.fill(x, padding, width, ch, settings::NOTE);
-        Painter { canvas, text, size }.run(&shaped, x + cw, padding + m.baseline, size, (1.0, 1.0), look);
+/// Draw the name of a tab. The tab you see has the colour of the panes below it.
+pub fn draw_tab(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, padding: f32, name: &str, shown: bool) {
+    let (width, height, cw) = (canvas.area.width as f32, canvas.area.height as f32, m.cell_width as f32);
+    canvas.clear(if shown { settings::BACKGROUND } else { settings::TABS });
+    if canvas.area.x > 0 {
+        canvas.fill(0.0, 0.0, 1.0, height, settings::LINE);
     }
+    let colour = if shown { settings::FOREGROUND } else { mix(settings::FOREGROUND, settings::BACKGROUND, settings::FADE) };
+    let cells = name_cells(name, ((width - padding * 2.0) / cw) as usize, colour);
+    let corner = ((width - cells.len() as f32 * cw) / 2.0, (height - m.cell_height as f32) / 2.0);
+    draw(canvas, text, m, size, (corner.0.round(), corner.1.round()), &Frame { columns: cells.len(), cells, ..Frame::default() });
+}
+
+/// Put a name into cells, as the terminal engine does with text. A long one ends in "…".
+fn name_cells(name: &str, room: usize, colour: u32) -> Vec<Cell> {
+    let cell = |letter, wide| Cell { letter, wide, look: Look { colour, ..Look::default() }, background: settings::BACKGROUND, marks: Vec::new() };
+    let mut cells: Vec<Cell> = Vec::new();
+    for letter in name.chars().filter(|c| !c.is_control()) {
+        match (letter.width(), cells.last_mut()) {
+            (Some(0), Some(before)) => before.marks.push(letter),
+            (Some(2), _) => cells.extend([cell(letter, true), cell(' ', false)]),
+            _ => cells.push(cell(letter, false)),
+        }
+    }
+    if cells.len() > room {
+        cells.truncate(room.saturating_sub(1));
+        cells.pop_if(|last| last.wide); // its other half is gone
+        cells.push(cell('…', false));
+    }
+    cells
+}
+
+/// Show a short message from mterm itself in the top right corner.
+pub fn draw_note(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, padding: f32, note: &str) {
+    let (cw, ch) = (m.cell_width as f32, m.cell_height as f32);
+    let look = Look { colour: settings::BACKGROUND, ..Look::default() };
+    let shaped = text.shape(note, false);
+    let width = shaped.width * size + cw * 2.0;
+    let x = canvas.area.width as f32 - padding - width;
+    canvas.fill(x, padding, width, ch, settings::NOTE);
+    Painter { canvas, text, size }.run(&shaped, x + cw, padding + m.baseline, size, (1.0, 1.0), look);
 }
 
 fn draw_cursor(canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32, shape: CursorShape, see_through: bool) {
@@ -274,10 +321,48 @@ mod tests {
         let m = text.metrics(SIZE);
         frame.columns = 10;
         frame.cells.resize(10, Cell { letter: ' ', background: settings::BACKGROUND, ..Cell::default() });
-        let (width, height) = (10 * m.cell_width as usize, m.cell_height as usize);
-        let mut pixels = vec![0; width * height];
-        draw(&mut Canvas { pixels: &mut pixels, width, height }, text, &m, SIZE, 0.0, &frame);
+        let area = Area { x: 0, y: 0, width: 10 * m.cell_width, height: m.cell_height };
+        let mut pixels = vec![settings::BACKGROUND; (area.width * area.height) as usize];
+        draw(&mut Canvas { pixels: &mut pixels, window_width: area.width as usize, area }, text, &m, SIZE, (0.0, 0.0), &frame);
         (pixels, m.cell_width as usize)
+    }
+
+    #[test]
+    fn a_pane_never_draws_outside_its_area() {
+        let Ok(mut text) = Text::new() else { return };
+        let m = text.metrics(SIZE);
+        let area = Area { x: 20, y: 10, width: 3 * m.cell_width, height: m.cell_height };
+        let (width, height) = (area.width as usize + 40, area.height as usize + 20);
+        let mut pixels = vec![1; width * height];
+        let mut canvas = Canvas { pixels: &mut pixels, window_width: width, area };
+        let look = Look { colour: 0xffffff, underline: true, ..Look::default() };
+        let cells = "ကျောင်း⚠Wj…".chars().map(|letter| Cell { letter, look, background: 0xff0000, ..Cell::default() }).collect::<Vec<_>>();
+        let columns = cells.len();
+        let frame = Frame { columns, cells, cursor: Some((8, 0, CursorShape::Block)), typing_at: Some((2, 0)), composing: "မင်္ဂလာပါ".into() };
+        for corner in [(-7.0, -5.0), (0.0, 0.0), (9.0, 12.0)] {
+            draw(&mut canvas, &mut text, &m, SIZE, corner, &frame);
+        }
+        draw_note(&mut canvas, &mut text, &m, SIZE, 8.0, "This message is too long for such a small pane.");
+        let inside = |i: usize| area.contains((i % width) as f64, (i / width) as f64);
+        assert!(pixels.iter().enumerate().all(|(i, &p)| inside(i) || p == 1));
+        assert!(pixels.iter().enumerate().any(|(i, &p)| inside(i) && p != 1));
+    }
+
+    #[test]
+    fn names_of_tabs_fit_their_room() {
+        let name = |name, room| {
+            let cells = name_cells(name, room, 0);
+            assert!(cells.len() <= room.max(1), "{name}");
+            cells.iter().map(|c| std::iter::once(c.letter).chain(c.marks.iter().copied()).collect::<String>()).collect::<Vec<_>>().join("|")
+        };
+        assert_eq!(name("zsh", 5), "z|s|h");
+        assert_eq!(name("a long name", 5), "a| |l|o|…");
+        assert_eq!(name("ab\x1b\ncd", 9), "a|b|c|d");
+        assert_eq!(name("ကို", 9), "ကို");
+        assert_eq!(name("a中b", 9), "a|中| |b");
+        assert_eq!(name("a中文", 4), "a|中| |…");
+        assert_eq!(name("中文字", 4), "中| |…", "half a letter is not left over");
+        assert_eq!(name("zsh", 0), "…");
     }
 
     #[test]
