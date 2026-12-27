@@ -4,6 +4,7 @@ use swash::scale::image::Content;
 use unicode_width::UnicodeWidthChar;
 
 use crate::burmese::{fit_scale, phrases};
+use crate::keys::{HELP, HELP_NOTES};
 use crate::settings;
 use crate::tabs::Area;
 use crate::text::{Metrics, Shaped, Text};
@@ -25,6 +26,8 @@ pub struct Cell {
     pub marks: Vec<char>,
     pub look: Look,
     pub background: u32,
+    /// The colour of a selection or a search, over the background.
+    pub selected: Option<u32>,
     pub wide: bool,
 }
 
@@ -174,42 +177,55 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, corner
     for (row, cells) in frame.cells.chunks(frame.columns).enumerate() {
         let top = corner.1 + row as f32 * ch;
         let x_of = |col: usize| corner.0 + col as f32 * cw;
+        let baseline = top + m.baseline;
+
+        // Where each cell starts and ends. In a phrase, that is where its syllable is drawn.
+        let mut places: Vec<_> = (0..cells.len()).map(|col| (x_of(col), x_of(col + 1))).collect();
+        let mut in_phrase = vec![false; cells.len()];
+        let mut shaped_phrases = Vec::new();
+        for p in phrases(cells.len(), |i| (cells[i].letter, cells[i].look)) {
+            let columns = p.start..p.start + p.columns;
+            let (mut letters, mut starts) = (String::new(), Vec::new());
+            for cell in &cells[columns.clone()] {
+                starts.push(letters.len());
+                letters.push(cell.letter);
+                letters.extend(&cell.marks);
+            }
+            let shaped = text.shape(&letters, cells[p.start].look.bold);
+            let scale = fit_scale(shaped.width * burmese_size, p.columns as f32 * cw, settings::MAX_STRETCH);
+            for (col, start) in columns.zip(starts) {
+                let (from, to) = shaped.syllable_at(start);
+                places[col] = (x_of(p.start) + from * burmese_size * scale, x_of(p.start) + to * burmese_size * scale);
+                in_phrase[col] = true;
+            }
+            shaped_phrases.push((p, shaped, scale));
+        }
+
+        let mut paint = |col: usize, colour: u32| {
+            // A short phrase can end before its last column does.
+            let ends = shaped_phrases.iter().any(|(p, ..)| p.start + p.columns == col + 1);
+            let (left, right) = (places[col].0, if ends { x_of(col + 1) } else { places[col].1 });
+            canvas.fill(left, top, right - left, ch, colour);
+        };
         for (col, cell) in cells.iter().enumerate().filter(|(_, c)| c.background != settings::BACKGROUND) {
-            canvas.fill(x_of(col), top, cw, ch, cell.background);
+            paint(col, cell.background);
+        }
+        // Later, because a cell that is not selected can share its syllable.
+        for (col, colour) in cells.iter().enumerate().filter_map(|(col, cell)| Some((col, cell.selected?))) {
+            paint(col, colour);
         }
 
         let mut cursor = frame.cursor.filter(|c| c.1 == row).map(|c| (c.0, c.2));
-        let found = phrases(cells.len(), |i| (cells[i].letter, cells[i].look));
-        let mut in_phrase = vec![false; cells.len()];
-        let baseline = top + m.baseline;
-
-        for p in &found {
-            let mut letters = String::new();
-            let mut cursor_byte = None;
-            for col in p.start..p.start + p.columns {
-                in_phrase[col] = true;
-                if cursor.is_some_and(|c| c.0 == col) {
-                    cursor_byte = Some(letters.len());
-                }
-                letters.push(cells[col].letter);
-                letters.extend(&cells[col].marks);
+        for (p, shaped, scale) in &shaped_phrases {
+            // The cursor marks the whole syllable, without breaking the phrase up.
+            if let Some((col, shape)) = cursor.take_if(|c| (p.start..p.start + p.columns).contains(&c.0)) {
+                let (left, right) = places[col];
+                draw_cursor(canvas, left, top, (right - left).max(2.0), ch, shape, true);
             }
             let look = cells[p.start].look;
-            let space = p.columns as f32 * cw;
-            let shaped = text.shape(&letters, look.bold);
-            let scale = fit_scale(shaped.width * burmese_size, space, settings::MAX_STRETCH);
-
-            // The cursor marks the whole syllable, without breaking the phrase up.
-            if let Some(byte) = cursor_byte
-                && let Some((_, shape)) = cursor.take()
-            {
-                let (from, to) = shaped.syllable_at(byte);
-                let (left, right) = (from * burmese_size * scale, to * burmese_size * scale);
-                draw_cursor(canvas, x_of(p.start) + left, top, (right - left).max(2.0), ch, shape, true);
-            }
             let mut painter = Painter { canvas: &mut *canvas, text: &mut *text, size };
-            painter.run(&shaped, x_of(p.start), baseline, burmese_size, (scale, 1.0), look);
-            painter.lines(x_of(p.start), baseline, space, look);
+            painter.run(shaped, x_of(p.start), baseline, burmese_size, (*scale, 1.0), look);
+            painter.lines(x_of(p.start), baseline, p.columns as f32 * cw, look);
         }
 
         if let Some((col, shape)) = cursor {
@@ -287,7 +303,7 @@ fn label_cells(label: &Label, room: usize, colour: u32) -> Vec<Cell> {
 
 /// Put a name into cells, as the terminal engine does with text. A long one ends in "…".
 fn name_cells(name: &str, room: usize, colour: u32) -> Vec<Cell> {
-    let cell = |letter, wide| Cell { letter, wide, look: Look { colour, ..Look::default() }, background: settings::BACKGROUND, marks: Vec::new() };
+    let cell = |letter, wide| Cell { letter, wide, look: Look { colour, ..Look::default() }, background: settings::BACKGROUND, ..Cell::default() };
     let mut cells: Vec<Cell> = Vec::new();
     for letter in name.chars().filter(|c| !c.is_control()) {
         match (letter.width(), cells.last_mut()) {
@@ -304,13 +320,97 @@ fn name_cells(name: &str, room: usize, colour: u32) -> Vec<Cell> {
     cells
 }
 
+fn blank() -> Cell {
+    Cell { letter: ' ', background: settings::BACKGROUND, ..Cell::default() }
+}
+
+/// The search field: what you type, and at the end how many places there are.
+pub fn search_frame(columns: usize, text: &str, old: bool, count: &str, focused: bool, composing: &str) -> Frame {
+    let faded = mix(settings::FOREGROUND, settings::BACKGROUND, settings::FADE);
+    let count = name_cells(count, columns, faded);
+    let end = columns - count.len();
+    // You type at the end, so that is the part to show. Leave a blank after the cursor.
+    let mut cells = name_cells(text, usize::MAX, settings::FOREGROUND);
+    cells.drain(..(cells.len() + 2).saturating_sub(end).min(cells.len()));
+    let cursor = cells.len();
+    if old {
+        cells.iter_mut().for_each(|cell| cell.selected = Some(settings::SELECTION));
+    }
+    if text.is_empty() {
+        cells = name_cells("Find in this pane", end, faded);
+    }
+    cells.resize(end, blank());
+    cells.extend(count);
+    let shape = if focused { CursorShape::Bar } else { CursorShape::Outline };
+    Frame { columns, cells, cursor: Some((cursor, 0, shape)), typing_at: Some((cursor, 0)), composing: composing.to_owned() }
+}
+
+/// The shortcuts in two columns, with notes below them.
+fn help_frame() -> Frame {
+    let heading = |text: &str| {
+        let mut cells = name_cells(text, usize::MAX, settings::FOREGROUND);
+        cells.iter_mut().for_each(|cell| cell.look.underline = true);
+        cells
+    };
+    let part = |(name, lines): &(&str, &[(&str, &str)])| {
+        let keys = lines.iter().map(|line| line.0.chars().count()).max().unwrap_or(0) + 2;
+        let line = |line: &(&str, &str)| {
+            let mut cells = name_cells(line.0, usize::MAX, settings::NOTE);
+            cells.resize(keys, blank());
+            cells.extend(name_cells(line.1, usize::MAX, settings::FOREGROUND));
+            cells
+        };
+        [heading(name), Vec::new()].into_iter().chain(lines.iter().map(line)).collect::<Vec<_>>()
+    };
+    let [mut rows, right] = HELP.each_ref().map(part);
+    let middle = rows.iter().map(Vec::len).max().unwrap_or(0) + 4;
+    rows.resize(rows.len().max(right.len()), Vec::new());
+    for (row, right) in rows.iter_mut().zip(right) {
+        row.resize(middle, blank());
+        row.extend(right);
+    }
+    rows.push(Vec::new());
+    rows.extend(HELP_NOTES.map(|note| name_cells(note, usize::MAX, mix(settings::FOREGROUND, settings::BACKGROUND, settings::FADE))));
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    rows.iter_mut().for_each(|row| row.resize(columns, blank()));
+    Frame { columns, cells: rows.concat(), ..Frame::default() }
+}
+
+/// Show the shortcuts in the middle of the window. If there is little room, the letters are smaller.
+pub fn draw_help(canvas: &mut Canvas, text: &mut Text, mut size: f32) {
+    let frame = help_frame();
+    let (columns, rows) = (frame.columns as u32 + 4, (frame.cells.len() / frame.columns) as u32 + 2);
+    let room = canvas.area;
+    let mut m = text.metrics(size);
+    while size > 4.0 && (columns * m.cell_width > room.width || rows * m.cell_height > room.height) {
+        size -= 0.5;
+        m = text.metrics(size);
+    }
+    let (width, height) = ((columns * m.cell_width).min(room.width), (rows * m.cell_height).min(room.height));
+    let area = Area { x: room.x + (room.width - width) / 2, y: room.y + (room.height - height) / 2, width, height };
+    draw_box(canvas, area);
+    draw(canvas, text, &m, size, (m.cell_width as f32 * 2.0, m.cell_height as f32), &frame);
+}
+
+/// Draw an empty box with a line around it, for something that covers a part of the panes.
+pub fn draw_box(canvas: &mut Canvas, area: Area) {
+    canvas.area = area;
+    canvas.clear(settings::TABS);
+    for edge in area.outline() {
+        canvas.area = edge;
+        canvas.clear(settings::LINE);
+    }
+    canvas.area = area;
+}
+
 /// Show a short message from mterm itself in the top right corner.
 pub fn draw_note(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, padding: f32, note: &str) {
     let (cw, ch) = (m.cell_width as f32, m.cell_height as f32);
     let look = Look { colour: settings::BACKGROUND, ..Look::default() };
     let shaped = text.shape(note, false);
     let width = shaped.width * size + cw * 2.0;
-    let x = canvas.area.width as f32 - padding - width;
+    // If there is not enough room, show the start.
+    let x = (canvas.area.width as f32 - padding - width).max(0.0);
     canvas.fill(x, padding, width, ch, settings::NOTE);
     Painter { canvas, text, size }.run(&shaped, x + cw, padding + m.baseline, size, (1.0, 1.0), look);
 }
@@ -370,6 +470,38 @@ mod tests {
     }
 
     #[test]
+    fn colours_follow_the_syllables() {
+        let Ok(mut text) = Text::new() else { return }; // no fonts on this computer
+        // The first and the last column of pixels with a colour behind these cells.
+        let coloured = |text: &mut Text, letters: &str, marked: std::ops::Range<usize>| {
+            let mut cells = name_cells(letters, 10, settings::FOREGROUND);
+            cells.iter_mut().for_each(|cell| cell.background = settings::TABS);
+            cells[marked].iter_mut().for_each(|cell| cell.selected = Some(settings::FOUND));
+            let (pixels, width) = picture(text, Frame { cells, ..Frame::default() });
+            let line: Vec<_> = (0..width * 10).filter(|x| pixels.chunks(width * 10).any(|row| row[*x] == settings::FOUND)).collect();
+            assert_eq!(line.last().unwrap() - line[0] + 1, line.len(), "no gaps in {letters}");
+            (line[0], line.last().unwrap() + 1, width)
+        };
+        for letters in ["abc", "မြန်မာ စာ", "ကျောင်းသား", "း", "ခွင့် နှင့်"] {
+            let columns = name_cells(letters, 10, 0).len();
+            let (start, end, width) = coloured(&mut text, letters, 0..columns);
+            assert_eq!((start, end), (0, columns * width), "all of {letters}");
+            let mut before = (0, 0);
+            for col in 0..columns {
+                let (start, end, _) = coloured(&mut text, letters, col..col + 1);
+                assert!((start, end) == before || start == before.1, "{letters} {col}: {start} to {end} after {before:?}");
+                before = (start, end);
+            }
+            assert_eq!(before.1, columns * width);
+        }
+        let (start, end, width) = coloured(&mut text, "ခွင့် နှင့်", 3..5);
+        let (shaped, size) = (text.shape("ခွင့် နှင့်", false), SIZE * settings::BURMESE_SIZE);
+        let scale = fit_scale(shaped.width * size, 5.0 * width as f32, settings::MAX_STRETCH);
+        let second = shaped.syllable_at("ခွင့် ".len()).0 * size * scale;
+        assert!((start as f32 - second).abs() <= 1.0 && end == 5 * width, "the second word: {start} to {end}, drawn at {second}");
+    }
+
+    #[test]
     fn names_of_tabs_fit_their_room() {
         let name = |name, room| {
             let cells = name_cells(name, room, 0);
@@ -401,6 +533,39 @@ mod tests {
         assert_eq!(label("2 zsh", 8), "2 zsh ● ");
         assert_eq!(label("2 zsh", 7), "2 z… ● ");
         assert_eq!(label("2 zsh", 0), "… ● ");
+    }
+
+    #[test]
+    fn the_search_field_shows_the_end_of_what_you_type() {
+        let field = |columns, text: &str, count: &str| {
+            let frame = search_frame(columns, text, false, count, true, "");
+            assert_eq!((frame.cells.len(), frame.typing_at), (columns, frame.cursor.map(|cursor| (cursor.0, 0))));
+            let letters: String = frame.cells.iter().flat_map(|cell| std::iter::once(cell.letter).chain(cell.marks.iter().copied())).collect();
+            (letters, frame.cursor.unwrap().0)
+        };
+        assert_eq!(field(16, "ab", "1 of 3"), ("ab        1 of 3".into(), 2));
+        assert_eq!(field(16, "abcdefghijk", "1 of 3"), ("defghijk  1 of 3".into(), 8));
+        assert_eq!(field(16, "ကို", ""), ("ကို               ".into(), 1));
+        assert_eq!(field(20, "", ""), ("Find in this pane   ".into(), 0));
+        for columns in 1..9 {
+            field(columns, "abcdef", "12 of 345");
+            field(columns, "", "");
+        }
+    }
+
+    #[test]
+    fn the_help_fits_in_any_window() {
+        let frame = help_frame();
+        let (columns, rows) = (frame.columns + 4, frame.cells.len() / frame.columns + 2);
+        assert!(columns * 9 <= 1000 && rows * 26 <= 640, "a new window shows it in normal letters");
+        let Ok(mut text) = Text::new() else { return };
+        for (width, height) in [(1000, 640), (500, 300), (90, 40), (1, 1)] {
+            let area = Area { x: 3, y: 2, width, height };
+            let (wide, high) = (width as usize + 5, height as usize + 5);
+            let mut pixels = vec![1; wide * high];
+            draw_help(&mut Canvas { pixels: &mut pixels, window_width: wide, area }, &mut text, SIZE);
+            assert!(pixels.iter().enumerate().all(|(i, &p)| area.contains((i % wide) as f64, (i / wide) as f64) || p == 1));
+        }
     }
 
     #[test]

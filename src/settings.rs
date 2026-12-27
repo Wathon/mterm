@@ -21,6 +21,11 @@ pub const BACKGROUND: u32 = 0x282c34;
 pub const FOREGROUND: u32 = 0xffffff;
 pub const CURSOR: u32 = 0xffffff;
 pub const SELECTION: u32 = 0x4b5263;
+/// Over text that you searched for. From 0 to 255 it is this strong at the place where you are,
+/// and at the other places.
+pub const FOUND: u32 = 0xffb000;
+pub const FOUND_HERE: u32 = 130;
+pub const FOUND_ELSEWHERE: u32 = 60;
 /// Behind the names of the tabs you do not see.
 pub const TABS: u32 = 0x1d2026;
 /// Between panes, and between tabs.

@@ -33,7 +33,7 @@ rm ~/.local/share/icons/hicolor/scalable/apps/mterm.svg
 ## Keys
 
 These are iTerm2's shortcuts, with the Win key in place of ⌘. The keys under "Or"
-do the same.
+do the same. To see the shortcuts inside mterm, press Win+/ or Ctrl+Shift+/.
 
 ### Tabs and panes
 
@@ -62,6 +62,10 @@ New tabs, panes and windows open in the folder you are in.
 | Win+C | Ctrl+Shift+C | Copy |
 | Win+V * | Ctrl+Shift+V | Paste |
 | Win+A * | Ctrl+Shift+A | Select everything, with the history |
+| Win+F | Ctrl+Shift+F | Find text |
+| Win+G | Ctrl+Shift+G, or Enter in the search field | Find the next one, further up |
+| Win+Shift+G | Shift+Enter in the search field | Find the one below |
+| Win+E | Ctrl+Shift+E | Find the selected text |
 | Win+K | Ctrl+Shift+K | Clear the screen and the history |
 | Win+Enter | Ctrl+Shift+Enter | Full screen, and back |
 | Win++ | Ctrl++ | Bigger text |
@@ -72,6 +76,19 @@ New tabs, panes and windows open in the folder you are in.
 | Ctrl+Shift+Home / End | | Go to the top / bottom |
 | Double / triple click | | Select a word / line |
 | Alt + drag | Shift + drag | Select text inside vim, htop and similar |
+
+### Finding text
+
+Win+F searches the pane you are in, with its history of 5000 lines. It starts with the
+newest text and goes up. Esc closes the search field.
+
+- Small letters also find capital letters. If you type a capital letter, capitals have to
+  match exactly.
+- Burmese is found in whatever order its vowels and signs were typed.
+- What you found stays selected, so Win+C copies it.
+- Programs that fill the screen keep their history to themselves, so mterm finds only what
+  they show. In Claude Code's full-screen mode, press Ctrl+O and then `/` to search the
+  whole conversation, or Ctrl+O and then `[` to search it with Win+F.
 
 ### Keys that GNOME takes
 
@@ -125,10 +142,11 @@ This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs
 | `src/settings.rs` | Fonts, sizes and colours. Start here, then install again. |
 | `src/burmese.rs` | Finds Burmese phrases and fits them to their columns |
 | `src/text.rs` | Finds fonts, shapes text, turns letters into pixels |
-| `src/screen.rs` | Draws panes, tabs and messages |
+| `src/screen.rs` | Draws panes, tabs, the search field, the help and messages |
 | `src/tabs.rs` | The tabs, and where the panes in each of them go |
 | `src/pane.rs` | One pane: a shell and what it shows |
-| `src/keys.rs` | The shortcuts. Turns other keys into bytes, and cleans pasted text |
+| `src/find.rs` | Finds text in a pane and its history |
+| `src/keys.rs` | The shortcuts and their help. Turns other keys into bytes, and cleans pasted text |
 | `src/clipboard.rs` | Copy and paste on Wayland and X11 |
 | `src/shell.rs` | Starts the shell, and listens to what programs in it print |
 | `src/status.rs` | Understands what programs say about their work |
@@ -174,12 +192,12 @@ that is no longer maintained.
 - A long Burmese word can split in the middle of a syllable at the right edge.
 - Long phrases are squeezed to roughly 80-85% width, and short ones may be
   widened by up to 15% (`MAX_STRETCH`).
-- No search or clickable links yet.
+- No clickable links yet. Search finds plain text, not patterns (regular expressions).
 - If several mterm windows are open, a click on a notification brings the one you used
   last to the front. That may be a different one.
 - Drawing uses the processor, not the graphics card.
 - Programs that count Burmese differently from Linux will put the cursor in the
   wrong place.
 
-`cargo test` checks the fitting, keyboard, paste, tab, pane, status and notification
-rules.
+`cargo test` checks the fitting, keyboard, paste, search, tab, pane, status and
+notification rules.

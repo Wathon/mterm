@@ -9,6 +9,15 @@ pub fn is_burmese(c: char) -> bool {
     matches!(c, '\u{1000}'..='\u{109F}' | '\u{A9E0}'..='\u{A9FF}' | '\u{AA60}'..='\u{AA7F}')
 }
 
+/// The marks on a letter, such as vowels. People type them in different orders. Sorted like this,
+/// the same syllables are always equal.
+const MARKS: &str = "\u{103B}\u{103C}\u{103D}\u{103E}\u{1031}\u{102D}\u{102E}\u{1032}\u{102F}\u{1030}\u{102B}\u{102C}\u{103A}\u{1036}\u{1037}\u{1038}";
+
+/// The place of a mark in this order, or None for everything else.
+pub fn mark_order(c: char) -> Option<usize> {
+    if matches!(c, '\u{102B}'..='\u{103E}') { MARKS.find(c) } else { None }
+}
+
 /// A run of Burmese that is drawn in one piece.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Phrase {

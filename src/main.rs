@@ -3,6 +3,7 @@
 
 mod burmese;
 mod clipboard;
+mod find;
 mod keys;
 mod notify;
 mod pane;
@@ -29,17 +30,18 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle};
-use winit::keyboard::{ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::platform::x11::ActiveEventLoopExtX11;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::clipboard::Clipboard;
+use crate::find::{Search, Way};
 use crate::keys::{Action, Press, Shortcut};
 use crate::notify::{Notice, Reply};
 use crate::pane::Pane;
-use crate::screen::{Canvas, Label};
+use crate::screen::{Canvas, Frame, Label};
 use crate::shell::{Listener, Size};
 use crate::status::{State, visible};
 use crate::tabs::{Area, Direction, Id, Tabs};
@@ -86,7 +88,8 @@ struct Open {
 
 /// What a mouse button took hold of, if it was not the text in a pane.
 enum Grip {
-    Tab,
+    /// Something that needs nothing more than the press, such as a tab.
+    Done,
     /// A line between panes, by its number.
     Line(usize),
 }
@@ -125,6 +128,9 @@ struct App {
     focus_changed: Instant,
     /// The pane whose program was last told that it has the keyboard.
     told: Option<Id>,
+    search: Search,
+    /// Whether the shortcuts are shown.
+    help: bool,
     /// A short message for the user, and when to take it away.
     note: Option<(String, Instant)>,
     /// When the user was last warned that closing these panes would stop a program.
@@ -164,6 +170,8 @@ fn main() {
         focused: false,
         focus_changed: Instant::now(),
         told: None,
+        search: Search::new(),
+        help: false,
         note: None,
         warned: None,
         notice: Notice::new(events.create_proxy()),
@@ -227,6 +235,27 @@ impl Open {
         &self.panes[&self.tabs.active()]
     }
 
+    /// Tell the keyboard's input method where you type, for its own window. `corner` is where the
+    /// text starts in that area.
+    fn show_input_method(&self, area: Area, corner: (f32, f32), frame: &Frame) {
+        if let Some((col, row)) = frame.typing_at {
+            let (width, height) = (self.metrics.cell_width, self.metrics.cell_height);
+            let at = PhysicalPosition::new(area.x + corner.0 as u32 + col as u32 * width, area.y + corner.1 as u32 + row as u32 * height);
+            self.window.set_ime_cursor_area(at, PhysicalSize::new(width, height));
+        }
+    }
+
+    /// Where the search field goes: over the first row of the active pane, at the right. If that
+    /// would hide the place that was found, it goes over the last row.
+    fn search_area(&self) -> Area {
+        let id = self.tabs.active();
+        let pane = self.tabs.places(self.room()).into_iter().find(|place| place.0 == id).map_or(self.room(), |place| place.1);
+        let width = (44 * self.metrics.cell_width).min(pane.width);
+        let height = (self.metrics.cell_height + self.padding() as u32).min(pane.height);
+        let down = if find::on_top(&self.panes[&id].engine.lock()) { pane.height - height } else { 0 };
+        Area { x: pane.x + pane.width - width, y: pane.y + down, width, height }
+    }
+
     /// What the programs in a tab say about their work: the most urgent word, and its colour.
     fn status(&self, tab: usize) -> Option<(String, u32)> {
         let panes = self.tabs.panes_in(tab).into_iter().filter_map(|id| self.panes.get(&id));
@@ -267,6 +296,9 @@ impl App {
     fn paste(&mut self) {
         let Some(pane) = self.open.as_ref().map(Open::active) else { return };
         if let Some(text) = self.clipboard.get() {
+            if self.search.pane.is_some() {
+                return self.search_for(text.trim().lines().next().unwrap_or_default());
+            }
             pane.engine.lock().scroll_display(Scroll::Bottom);
             pane.send(keys::clean_paste(&text, pane.mode().contains(TermMode::BRACKETED_PASTE)));
             pane.status.lock().seen();
@@ -291,6 +323,8 @@ impl App {
     fn arrange(&mut self) {
         let Some(open) = &mut self.open else { return };
         open.fit(false);
+        // The search belongs to one pane.
+        self.search.pane.take_if(|pane| *pane != open.tabs.active());
         let now = self.focused.then_some(open.tabs.active());
         if now != self.told {
             for (id, code) in [(self.told, "\x1b[O"), (now, "\x1b[I")] {
@@ -366,7 +400,45 @@ impl App {
         self.arrange();
     }
 
+    /// Add to the text that you search for.
+    fn search_for(&mut self, text: &str) {
+        self.help = false;
+        if self.search.add(text) {
+            self.go(Way::Here);
+        }
+    }
+
+    /// Go to a place with that text.
+    fn go(&mut self, way: Way) {
+        let Some(pane) = self.open.as_ref().map(Open::active) else { return };
+        let found = find::go(&mut pane.engine.lock(), &self.search.text, way);
+        self.search.count_soon();
+        self.dirty = true;
+        if !found && self.search.pane.is_none() {
+            self.show_note(format!("Not found: {}", self.search.text), Duration::from_secs(2));
+        }
+    }
+
+    /// Use a key in the search field.
+    fn search_key(&mut self, press: &Press) {
+        match press.key {
+            Key::Named(NamedKey::Escape) => self.search.pane = None,
+            Key::Named(NamedKey::Enter) if press.mods.shift_key() => self.go(Way::Down),
+            Key::Named(NamedKey::Enter | NamedKey::ArrowUp) => self.go(Way::Up),
+            Key::Named(NamedKey::ArrowDown) => self.go(Way::Down),
+            Key::Named(NamedKey::ArrowRight | NamedKey::End) => self.search.old = false,
+            Key::Named(NamedKey::Backspace) => {
+                self.search.erase();
+                self.go(Way::Here);
+            }
+            _ if (press.mods - ModifiersState::SHIFT).is_empty() => self.search_for(press.text.unwrap_or_default()),
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
     fn type_text(&mut self, bytes: Vec<u8>) {
+        self.help = false;
         let Some(pane) = self.open.as_ref().map(Open::active) else { return };
         {
             let mut term = pane.engine.lock();
@@ -489,9 +561,11 @@ impl App {
     fn run(&mut self, shortcut: Shortcut, events: &ActiveEventLoop) {
         let Some(open) = &mut self.open else { return };
         let text_size = open.text_size;
+        let help = std::mem::take(&mut self.help);
         match shortcut {
             Shortcut::Copy => self.copy(),
             Shortcut::Paste => self.paste(),
+            Shortcut::SelectAll if self.search.pane.is_some() => self.search.old = true,
             Shortcut::SelectAll => shell::select_all(&mut open.active().engine.lock()),
             Shortcut::Clear => shell::clear(&mut open.active().engine.lock()),
             Shortcut::NewWindow => {
@@ -534,6 +608,18 @@ impl App {
             Shortcut::SmallerText => self.set_text_size(text_size - 1.0),
             Shortcut::NormalText => self.set_text_size(settings::FONT_SIZE),
             Shortcut::Scroll(by) => open.active().engine.lock().scroll_display(by),
+            Shortcut::FindSelected => {
+                let text = open.active().engine.lock().selection_to_string().unwrap_or_default();
+                if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
+                    self.search.old = true;
+                    self.search.add(line);
+                }
+                self.search.open(open.tabs.active());
+            }
+            Shortcut::Find => self.search.open(open.tabs.active()),
+            Shortcut::FindNext { .. } if self.search.text.is_empty() => self.search.open(open.tabs.active()),
+            Shortcut::FindNext { up } => self.go(if up { Way::Up } else { Way::Down }),
+            Shortcut::Help => self.help = !help,
         }
         self.arrange();
     }
@@ -573,8 +659,21 @@ impl App {
             }
             return;
         }
+        let searching = self.search.pane.is_some();
         match keys::encode(&press, mode) {
-            Some(bytes) if action == Action::Release => pane.send(bytes),
+            Some(bytes) if action == Action::Release && !searching => pane.send(bytes),
+            _ if action == Action::Release => {}
+            Some(_) if self.help && !own => {
+                // Only close it. It may hide a question that this key would answer.
+                self.help = false;
+                self.own_key = Some(event.physical_key);
+                self.dirty = true;
+            }
+            _ if searching && !own => {
+                self.search_key(&press);
+                // Did it close the field?
+                self.own_key = self.search.pane.is_none().then_some(event.physical_key);
+            }
             Some(bytes) if !own => self.type_text(bytes),
             _ => {}
         }
@@ -616,8 +715,15 @@ impl App {
         let Some(open) = &mut self.open else { return };
         let (names, room) = open.areas();
         let (x, y) = (self.mouse.x, self.mouse.y);
+        // A click closes the help. It also closes the search, unless it is on the field.
+        if std::mem::take(&mut self.help) || self.search.pane.is_some() && self.search.area.contains(x, y) {
+            self.grip = Some(Grip::Done);
+            self.dirty = true;
+            return;
+        }
+        self.search.pane = None;
         if let Some(tab) = open.tabs.name_places(names).iter().position(|area| area.contains(x, y)) {
-            self.grip = Some(Grip::Tab);
+            self.grip = Some(Grip::Done);
             if button == MouseButton::Middle {
                 let panes = open.tabs.panes_in(tab);
                 return self.close(panes, events);
@@ -740,16 +846,27 @@ impl App {
         let (names, room) = open.areas();
         let (Some(w), Some(h)) = (NonZeroU32::new(open.size.width), NonZeroU32::new(open.size.height)) else { return };
         let (pad, size, active) = (open.padding(), open.font_size(), open.tabs.active());
+        let searching = self.search.pane.is_some();
         let mut frames = Vec::new();
         for (id, area) in open.tabs.places(room) {
-            let frame = open.panes[&id].frame(id == active, self.focused, if id == active { &self.composing } else { "" });
-            if let Some((col, row)) = frame.typing_at.filter(|_| id == active) {
-                let (width, height) = (open.metrics.cell_width, open.metrics.cell_height);
-                let at = PhysicalPosition::new(area.x + pad as u32 + col as u32 * width, area.y + pad as u32 + row as u32 * height);
-                open.window.set_ime_cursor_area(at, PhysicalSize::new(width, height));
+            let typing = id == active && !searching;
+            let search = (id == active && searching).then_some(&*self.search.text);
+            let frame = open.panes[&id].frame(id == active, self.focused && !searching, if typing { &self.composing } else { "" }, search);
+            if typing {
+                open.show_input_method(area, (pad, pad), &frame);
             }
             frames.push((area, frame));
         }
+        // The search field is one line of text, in the middle of its height.
+        let middle = (pad, (pad / 2.0).floor());
+        let field = searching.then(|| {
+            self.search.area = open.search_area();
+            self.search.count(&open.active().engine.lock());
+            let columns = open.grid(self.search.area).columns;
+            let frame = screen::search_frame(columns, &self.search.text, self.search.old, &self.search.count, self.focused, &self.composing);
+            open.show_input_method(self.search.area, middle, &frame);
+            frame
+        });
         let edges = if open.tabs.covering() { room.outline().to_vec() } else { open.tabs.lines(room).into_iter().map(|line| line.0).collect() };
         let mut labels = Vec::new();
         if names.height > 0 {
@@ -777,9 +894,19 @@ impl App {
             canvas.area = *area;
             screen::draw_tab(&mut canvas, &mut self.text, &open.metrics, size, pad, label, tab == open.tabs.shown());
         }
+        if let Some(field) = &field {
+            screen::draw_box(&mut canvas, self.search.area);
+            screen::draw(&mut canvas, &mut self.text, &open.metrics, size, middle, field);
+        }
         if let Some((note, _)) = &self.note {
-            canvas.area = room;
+            // Leave the search field free.
+            let down = if searching { self.search.area.height } else { 0 };
+            canvas.area = Area { y: room.y + down, height: room.height.saturating_sub(down), ..room };
             screen::draw_note(&mut canvas, &mut self.text, &open.metrics, size, pad, note);
+        }
+        if self.help {
+            canvas.area = room;
+            screen::draw_help(&mut canvas, &mut self.text, size);
         }
         open.window.pre_present_notify();
         let _ = buffer.present();
@@ -912,7 +1039,11 @@ impl ApplicationHandler<Signal> for App {
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 self.composing.clear();
-                self.type_text(text.into_bytes());
+                if self.search.pane.is_some() {
+                    self.search_for(&text);
+                } else {
+                    self.type_text(text.into_bytes());
+                }
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
             WindowEvent::MouseInput { state, button, .. } => self.mouse_button(state, button, events),
@@ -924,8 +1055,11 @@ impl ApplicationHandler<Signal> for App {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let next = self.drawn + FRAME_TIME;
         self.dirty |= self.note.take_if(|note| Instant::now() >= note.1).is_some();
+        self.dirty |= self.search.next_count().is_some_and(|at| Instant::now() >= at);
         self.forget_programs();
-        let later = [self.tell_desktop(), self.tell_news(), self.look_at, self.note.as_ref().map(|note| note.1)];
+        // The next drawing counts anyway. A hidden window may not draw for a long time.
+        let count = self.search.next_count().filter(|_| !self.dirty);
+        let later = [self.tell_desktop(), self.tell_news(), self.look_at, self.note.as_ref().map(|note| note.1), count];
         let idle = later.into_iter().flatten().min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         if !self.dirty {
             events.set_control_flow(idle);

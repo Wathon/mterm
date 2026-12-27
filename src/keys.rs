@@ -53,13 +53,61 @@ pub enum Shortcut {
     SmallerText,
     NormalText,
     Scroll(Scroll),
+    Find,
+    /// Search for the text that is selected.
+    FindSelected,
+    /// Go to the next place that was found. As in iTerm2 that is further up, in older text.
+    FindNext { up: bool },
+    /// Show the shortcuts, or hide them again.
+    Help,
 }
+
+/// The shortcuts, for the help in mterm. README.md says more about them.
+pub const HELP: [(&str, &[(&str, &str)]); 2] = [
+    ("Tabs and panes", &[
+        ("Win+T", "New tab"),
+        ("Win+D", "New pane on the right"),
+        ("Win+Shift+D", "New pane below"),
+        ("Win+Shift+] / [", "Next / previous tab"),
+        ("Win+1 to 9", "Go to that tab"),
+        ("Win+] / [", "Next / previous pane"),
+        ("Win+Alt+arrows", "Go to the pane on that side"),
+        ("Win+Ctrl+arrows", "Move the line between panes"),
+        ("Win+Shift+Enter", "Show only this pane, or all"),
+        ("Win+W", "Close the pane"),
+        ("Win+Alt+W", "Close the tab"),
+        ("Win+Shift+W", "Close the window"),
+        ("Win+N", "New window"),
+    ]),
+    ("Text", &[
+        ("Win+F", "Find text"),
+        ("Win+G / Win+Shift+G", "Find the next one up / down"),
+        ("Win+E", "Find the selected text"),
+        ("Win+C / Win+V", "Copy / paste"),
+        ("Win+A", "Select everything"),
+        ("Win+K", "Clear screen and history"),
+        ("Win+Enter", "Full screen, and back"),
+        ("Win++ / Win+-", "Bigger / smaller text"),
+        ("Win+0", "Normal text"),
+        ("Ctrl+Shift+↑ / ↓", "Scroll one line"),
+        ("Shift+PageUp / PageDown", "Scroll one page"),
+        ("Ctrl+Shift+Home / End", "Go to the top / bottom"),
+        ("Alt + drag", "Select text in vim and similar"),
+        ("Win+/", "Show or hide this help"),
+    ]),
+];
+/// What to say below them.
+pub const HELP_NOTES: [&str; 3] = [
+    "Ctrl+Shift does the same as Win alone, except with - and with 1 to 9.",
+    "GNOME keeps some of the Win keys. The script gnome-keys.sh gives them to mterm.",
+    "Press any key to close this help.",
+];
 
 impl Shortcut {
     /// Whether to do it again and again while the key is held. Closing must not repeat: it
     /// would answer its own warning about a running program.
     pub fn repeats(self) -> bool {
-        matches!(self, Self::Paste | Self::BiggerText | Self::SmallerText | Self::Scroll(_) | Self::MoveLine(_))
+        matches!(self, Self::Paste | Self::BiggerText | Self::SmallerText | Self::Scroll(_) | Self::MoveLine(_) | Self::FindNext { .. })
     }
 }
 
@@ -109,6 +157,11 @@ pub fn shortcut(press: &Press, mode: TermMode, selected: bool) -> Option<Shortcu
         'v' if command => Shortcut::Paste,
         'a' if command => Shortcut::SelectAll,
         'k' if command => Shortcut::Clear,
+        'f' if command => Shortcut::Find,
+        'e' if command => Shortcut::FindSelected,
+        'g' if command || win_shift => Shortcut::FindNext { up: command },
+        // With Shift it is a question mark, the key for help in iTerm2 and in GNOME.
+        '/' if command || win_shift => Shortcut::Help,
         'n' if command => Shortcut::NewWindow,
         't' if command => Shortcut::NewTab,
         'd' if command || win_shift => Shortcut::Split { side_by_side: command },
@@ -446,6 +499,7 @@ mod tests {
             ("n", "ည", KeyN, "NewWindow"), ("w", "တ", KeyW, "ClosePane"), ("=", "=", Equal, "BiggerText"), ("0", "၀", Digit0, "NormalText"),
             ("t", "အ", KeyT, "NewTab"), ("d", "ိ", KeyD, "Split { side_by_side: true }"),
             ("[", "ဟ", BracketLeft, "NextPane { forwards: false }"), ("]", "ဩ", BracketRight, "NextPane { forwards: true }"),
+            ("f", "\u{103a}", KeyF, "Find"), ("e", "န", KeyE, "FindSelected"), ("g", "\u{102b}", KeyG, "FindNext { up: true }"), ("/", "။", Slash, "Help"),
         ];
         for mods in [WIN, BOTH] {
             for (english, burmese, code, does) in keys {
@@ -470,6 +524,7 @@ mod tests {
             ("d", "ိ", KeyD, win_shift, "Split { side_by_side: false }"),
             ("w", "တ", KeyW, win_alt, "CloseTab"), ("w", "တ", KeyW, win_shift, "CloseWindow"),
             ("[", "ဟ", BracketLeft, win_shift, "NextTab { forwards: false }"), ("]", "ဩ", BracketRight, win_shift, "NextTab { forwards: true }"),
+            ("g", "\u{102b}", KeyG, win_shift, "FindNext { up: false }"), ("/", "။", Slash, win_shift, "Help"),
             ("1", "၁", Digit1, WIN, "Tab(0)"), ("9", "၉", Digit9, WIN, "Tab(8)"),
         ] {
             for typed in [english, burmese] {
@@ -504,7 +559,7 @@ mod tests {
     fn programs_keep_the_keys_they_need() {
         use KeyCode::*;
         let ctrl = ModifiersState::CONTROL;
-        for (typed, code) in [("c", KeyC), ("v", KeyV), ("a", KeyA), ("k", KeyK), ("n", KeyN), ("w", KeyW), ("t", KeyT), ("d", KeyD), ("[", BracketLeft)] {
+        for (typed, code) in [("c", KeyC), ("v", KeyV), ("a", KeyA), ("k", KeyK), ("n", KeyN), ("w", KeyW), ("t", KeyT), ("d", KeyD), ("[", BracketLeft), ("f", KeyF), ("e", KeyE), ("g", KeyG), ("/", Slash)] {
             assert_eq!(own(Key::Character(typed.into()), code, ctrl, TermMode::empty(), true), "");
             assert_eq!(own(Key::Character(typed.into()), code, BOTH | ModifiersState::ALT, TermMode::empty(), true), "");
         }
@@ -551,6 +606,56 @@ mod tests {
             assert!(!once.repeats(), "{once:?}");
         }
         assert!(Scroll(super::Scroll::PageUp).repeats() && BiggerText.repeats() && MoveLine(Direction::Up).repeats());
+        assert!(FindNext { up: true }.repeats() && !Find.repeats() && !Help.repeats());
+    }
+
+    /// The names of what mterm does for a key in the help, such as `Win+Shift+D`.
+    fn does(keys: &str) -> Vec<String> {
+        let (mut mods, mut key) = (NONE, keys);
+        for (name, one) in [("Win+", WIN), ("Ctrl+", ModifiersState::CONTROL), ("Shift+", ModifiersState::SHIFT), ("Alt+", ModifiersState::ALT)] {
+            if let Some(rest) = key.strip_prefix(name) {
+                (mods, key) = (mods | one, rest);
+            }
+        }
+        let named = |keys: &[NamedKey]| keys.iter().map(|key| Key::Named(*key)).collect::<Vec<_>>();
+        let keys = match key {
+            "Enter" => named(&[NamedKey::Enter]),
+            "PageUp" => named(&[NamedKey::PageUp]),
+            "PageDown" => named(&[NamedKey::PageDown]),
+            "Home" => named(&[NamedKey::Home]),
+            "End" => named(&[NamedKey::End]),
+            "↑" => named(&[NamedKey::ArrowUp]),
+            "↓" => named(&[NamedKey::ArrowDown]),
+            "arrows" => named(&[NamedKey::ArrowLeft, NamedKey::ArrowRight, NamedKey::ArrowUp, NamedKey::ArrowDown]),
+            "1 to 9" => ('1'..='9').map(|number| Key::Character(number.to_string().into())).collect(),
+            _ => vec![Key::Character(key.to_lowercase().into())],
+        };
+        keys.into_iter().map(|key| own(key, KeyCode::F13, mods, TermMode::empty(), true)).collect()
+    }
+
+    #[test]
+    fn the_help_knows_every_shortcut() {
+        let mut helped = std::collections::BTreeSet::new();
+        for (keys, _) in HELP.iter().flat_map(|part| part.1).filter(|line| !line.0.contains("drag")) {
+            // After a slash comes a whole shortcut, or only another last key.
+            let (first, second) = keys.split_once(" / ").unwrap_or((keys, ""));
+            let start = first.rfind('+').map_or(0, |at| at + 1);
+            let second = if second.contains('+') || second.is_empty() { second.to_owned() } else { format!("{}{second}", &first[..start]) };
+            for keys in [first, &second].into_iter().filter(|keys| !keys.is_empty()) {
+                let does = does(keys);
+                assert!(does.iter().all(|name| !name.is_empty()), "{keys} does nothing");
+                helped.extend(does);
+            }
+        }
+        // Try all keys that there are.
+        let letters = (' '..='~').map(|letter| Key::Character(letter.to_string().into()));
+        let named = [NamedKey::Enter, NamedKey::Tab, NamedKey::PageUp, NamedKey::PageDown, NamedKey::Home, NamedKey::End, NamedKey::ArrowUp, NamedKey::ArrowDown, NamedKey::ArrowLeft, NamedKey::ArrowRight, NamedKey::Escape, NamedKey::Space, NamedKey::Backspace, NamedKey::Delete, NamedKey::F1];
+        for key in letters.chain(named.map(Key::Named)) {
+            for mods in (0..16).map(|bits| [WIN, ModifiersState::CONTROL, ModifiersState::SHIFT, ModifiersState::ALT].into_iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1).fold(NONE, |all, (_, one)| all | one)) {
+                let does = own(key.clone(), KeyCode::F13, mods, TermMode::empty(), true);
+                assert!(does.is_empty() || helped.contains(&does), "the help does not have {does}: {key:?} {mods:?}");
+            }
+        }
     }
 
     #[test]
