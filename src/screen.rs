@@ -127,7 +127,7 @@ impl Painter<'_, '_> {
             let gx = x + g.x * size * scale.0;
             let quarter = (gx * 4.0).round() as i32;
             let shift = quarter.rem_euclid(4) as u8;
-            if let Some(image) = self.text.pixels(shaped.face, g.id, size, scale, shift, look.bold, look.italic) {
+            if let Some(image) = self.text.pixels(shaped.face, g.id, size, scale, shift, look.italic) {
                 let y = (baseline - g.y * size * scale.1).round() as i32;
                 self.canvas.glyph(&image, quarter.div_euclid(4), y, look.colour);
             }
@@ -245,7 +245,8 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, corner
             }
             let mut letters = String::from(cell.letter);
             letters.extend(&cell.marks);
-            let shaped = painter.text.shape(&letters, look.bold);
+            // Bold lines and blocks would not fit the ones next to them.
+            let shaped = painter.text.shape(&letters, look.bold && !is_line_drawing(cell.letter));
             if is_line_drawing(cell.letter) {
                 painter.run(&shaped, x_of(col), top + m.box_baseline, size, m.box_scale, look);
             } else {
@@ -489,7 +490,8 @@ mod tests {
             let mut before = (0, 0);
             for col in 0..columns {
                 let (start, end, _) = coloured(&mut text, letters, col..col + 1);
-                assert!((start, end) == before || start == before.1, "{letters} {col}: {start} to {end} after {before:?}");
+                // A cell of the same syllable, or the next one. The last cell can have a blank after it.
+                assert!(start == before.0 && end >= before.1 || start == before.1, "{letters} {col}: {start} to {end} after {before:?}");
                 before = (start, end);
             }
             assert_eq!(before.1, columns * width);
@@ -499,6 +501,18 @@ mod tests {
         let scale = fit_scale(shaped.width * size, 5.0 * width as f32, settings::MAX_STRETCH);
         let second = shaped.syllable_at("ခွင့် ".len()).0 * size * scale;
         assert!((start as f32 - second).abs() <= 1.0 && end == 5 * width, "the second word: {start} to {end}, drawn at {second}");
+    }
+
+    #[test]
+    fn frames_are_the_same_in_bold() {
+        let Ok(mut text) = Text::new() else { return }; // no fonts on this computer
+        let mut drawn = |letters: &str, bold: bool| {
+            let mut cells = name_cells(letters, 10, settings::FOREGROUND);
+            cells.iter_mut().for_each(|cell| cell.look.bold = bold);
+            picture(&mut text, Frame { cells, ..Frame::default() }).0
+        };
+        assert!(drawn("─│┼═║╭╯█▒▄", true) == drawn("─│┼═║╭╯█▒▄", false));
+        assert!(drawn("frame", true) != drawn("frame", false));
     }
 
     #[test]

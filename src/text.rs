@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use fontdb::{Database, Family, Query, Weight};
+use harfrust::font::Blob;
 use harfrust::{Buffer, Font, ShapeOptions, ShaperFont};
 use swash::FontRef;
 use swash::scale::image::{Content, Image};
@@ -13,11 +14,20 @@ use swash::zeno::{Angle, Format, Transform, Vector};
 use crate::burmese::is_burmese;
 use crate::settings;
 
+/// If a font has no bold letters, the edges of its letters move out by this part of their size.
+const THICKER: f32 = 1.0 / 48.0;
+
+/// A font in one weight.
 struct Face {
-    data: Vec<u8>,
+    id: fontdb::ID,
+    data: Blob,
     index: u32,
     shaper: Font,
     units: f32,
+    /// The weight to ask for, if the file has all weights in it.
+    weight: Option<(&'static str, f32)>,
+    /// Whether to draw the letters thicker, because the font has no bold ones.
+    thicken: bool,
 }
 
 impl Face {
@@ -56,17 +66,18 @@ struct GlyphKey {
     size: u32,
     scale: (u32, u32),
     shift: u8,
-    bold: bool,
     italic: bool,
 }
 
 pub struct Text {
     db: Database,
     faces: Vec<Face>,
-    loaded: HashMap<fontdb::ID, usize>,
+    /// Where a font is in `faces`, regular or bold.
+    loaded: HashMap<(fontdb::ID, bool), usize>,
     english: [usize; 2], // regular, bold
     burmese: [usize; 2],
-    fallback: HashMap<char, usize>,
+    /// Fonts for the characters that ours do not have.
+    fallback: HashMap<char, Option<fontdb::ID>>,
     shaped: HashMap<(String, bool), Rc<Shaped>>,
     pixels: HashMap<GlyphKey, Option<Rc<Image>>>,
     scaler: ScaleContext,
@@ -108,7 +119,7 @@ impl Text {
         for name in names.iter().map(|n| Family::Name(n)).chain([last]) {
             let find = |weight| self.db.query(&Query { families: &[name], weight, ..Query::default() });
             if let (Some(regular), Some(bold)) = (find(Weight::NORMAL), find(Weight::BOLD)) {
-                if let (Some(r), Some(b)) = (self.load(regular), self.load(bold)) {
+                if let (Some(r), Some(b)) = (self.load(regular, false), self.load(bold, true)) {
                     return Some([r, b]);
                 }
             }
@@ -116,23 +127,31 @@ impl Text {
         None
     }
 
-    fn load(&mut self, id: fontdb::ID) -> Option<usize> {
-        if let Some(&i) = self.loaded.get(&id) {
+    fn load(&mut self, id: fontdb::ID, bold: bool) -> Option<usize> {
+        if let Some(&i) = self.loaded.get(&(id, bold)) {
             return Some(i);
         }
-        let (data, index) = self.db.with_face_data(id, |data, index| (data.to_vec(), index))?;
-        FontRef::from_index(&data, index as usize)?;
-        let shaper = Font::new(data.clone(), index)?;
+        // Regular and bold can be the same file. Then they share its data.
+        let (data, index) = match self.loaded.get(&(id, !bold)) {
+            Some(&i) => (self.faces[i].data.clone(), self.faces[i].index),
+            None => self.db.with_face_data(id, |data, index| (Blob::from(data.to_vec()), index))?,
+        };
+        let all_weights = FontRef::from_index(&data, index as usize)?.attributes().has_weight_variation();
+        let weight = all_weights.then_some(("wght", if bold { 700.0 } else { 400.0 }));
+        let thicken = bold && !all_weights && self.db.face(id)?.weight < Weight::SEMIBOLD;
+        let shaper = Font::new(data.clone(), index)?.instance_builder().variations(weight).build();
         let units = f32::from(shaper.units_per_em());
-        self.faces.push(Face { data, index, shaper, units });
-        self.loaded.insert(id, self.faces.len() - 1);
+        self.faces.push(Face { id, data, index, shaper, units, weight, thicken });
+        self.loaded.insert((id, bold), self.faces.len() - 1);
         Some(self.faces.len() - 1)
     }
 
     pub fn metrics(&self, size: f32) -> Metrics {
-        let font = self.faces[self.english[0]].font();
-        let m = font.metrics(&[]).scale(size);
-        let advance = font.glyph_metrics(&[]).scale(size).advance_width(font.charmap().map('0'));
+        let face = &self.faces[self.english[0]];
+        let font = face.font();
+        let weight: Vec<_> = font.variations().normalized_coords(face.weight).collect();
+        let m = font.metrics(&weight).scale(size);
+        let advance = font.glyph_metrics(&weight).scale(size).advance_width(font.charmap().map('0'));
         let cell_width = advance.round().max(1.0);
         let cell_height = (size * settings::LINE_HEIGHT).round().max(1.0);
         let natural = m.ascent + m.descent;
@@ -153,18 +172,15 @@ impl Text {
         if has(&self.faces[ours]) {
             return ours;
         }
-        if let Some(&i) = self.fallback.get(&c) {
-            return i;
-        }
-        let found = self.faces.iter().position(has).or_else(|| {
+        let other = *self.fallback.entry(c).or_insert_with(|| {
             let covers = |id| {
                 let test = |d: &[u8], i| FontRef::from_index(d, i as usize).is_some_and(|f| f.charmap().map(c) != 0);
                 self.db.with_face_data(id, test).unwrap_or(false)
             };
-            let id = self.db.faces().filter(|f| f.weight == Weight::NORMAL).map(|f| f.id).find(|&id| covers(id));
-            id.and_then(|id| self.load(id))
+            let loaded = self.faces.iter().find(|f| has(f)).map(|f| f.id);
+            loaded.or_else(|| self.db.faces().filter(|f| f.weight == Weight::NORMAL).map(|f| f.id).find(|&id| covers(id)))
         });
-        *self.fallback.entry(c).or_insert(found.unwrap_or(ours))
+        other.and_then(|id| self.load(id, bold)).unwrap_or(ours)
     }
 
     /// Shape a piece of text that is all in one font.
@@ -202,19 +218,20 @@ impl Text {
     }
 
     /// The pixels of one glyph. `shift` is a quarter-pixel step, 0 to 3.
-    #[allow(clippy::too_many_arguments)]
-    pub fn pixels(&mut self, face: usize, id: u16, size: f32, scale: (f32, f32), shift: u8, bold: bool, italic: bool) -> Option<Rc<Image>> {
-        let key = GlyphKey { face, id, size: size.to_bits(), scale: (scale.0.to_bits(), scale.1.to_bits()), shift, bold, italic };
+    pub fn pixels(&mut self, face: usize, id: u16, size: f32, scale: (f32, f32), shift: u8, italic: bool) -> Option<Rc<Image>> {
+        let key = GlyphKey { face, id, size: size.to_bits(), scale: (scale.0.to_bits(), scale.1.to_bits()), shift, italic };
         if let Some(done) = self.pixels.get(&key) {
             return done.clone();
         }
-        let mut scaler = self.scaler.builder(self.faces[face].font()).size(size).hint(false).build();
+        let face = &self.faces[face];
+        let mut scaler = self.scaler.builder(face.font()).size(size).hint(false).variations(face.weight).build();
         let mut transform = Transform::scale(scale.0, scale.1);
         if italic {
             transform = Transform::skew(Angle::from_degrees(12.0), Angle::ZERO).then(&transform);
         }
         let image = Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline])
             .format(Format::Alpha)
+            .embolden(if face.thicken { size * THICKER } else { 0.0 })
             .transform(Some(transform))
             .offset(Vector::new(f32::from(shift) / 4.0, 0.0))
             .render(&mut scaler, id)
@@ -225,5 +242,33 @@ impl Text {
         }
         self.pixels.insert(key, image.clone());
         image
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How much ink a letter needs. None if no font has the letter.
+    fn ink(text: &mut Text, letter: char, bold: bool) -> Option<u32> {
+        let shaped = text.shape(&letter.to_string(), bold);
+        let glyph = shaped.glyphs.first().filter(|glyph| glyph.id != 0)?;
+        let image = text.pixels(shaped.face, glyph.id, settings::FONT_SIZE, (1.0, 1.0), 0, false)?;
+        Some(image.data.iter().map(|&pixel| u32::from(pixel)).sum())
+    }
+
+    #[test]
+    fn bold_letters_are_thicker() {
+        let Ok(mut text) = Text::new() else { return }; // no fonts on this computer
+        for letter in ['a', 'H', '0', 'က', 'မ', '✓', '→', '❯'] {
+            let (Some(regular), Some(bold)) = (ink(&mut text, letter, false), ink(&mut text, letter, true)) else { continue };
+            // Many bold fonts have the same symbols as the regular ones. But if there is no bold
+            // font, mterm has to make them thicker.
+            let [face, bold_face] = [false, true].map(|bold| text.face_for(letter, bold));
+            let no_bold = text.faces[face].id == text.faces[bold_face].id && text.faces[bold_face].weight.is_none();
+            if letter.is_alphanumeric() || no_bold {
+                assert!(bold * 10 > regular * 11, "{letter}: {bold} is not much more than {regular}");
+            }
+        }
     }
 }
