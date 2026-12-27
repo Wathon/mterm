@@ -183,6 +183,12 @@ pub fn on_top<L>(term: &Term<L>) -> bool {
     selected(term).is_some_and(|place| place.0.line.0 == -(term.grid().display_offset() as i32))
 }
 
+/// Whether you can see some of the selected text.
+pub fn in_sight<L>(term: &Term<L>) -> bool {
+    let top = -(term.grid().display_offset() as i32);
+    selected(term).is_some_and(|(first, last)| last.line.0 >= top && first.line.0 < top + term.screen_lines() as i32)
+}
+
 fn places_in(line: &[Letter], wanted: &[Letter]) -> Vec<Place> {
     let same = |a: &[Letter], b: &[Letter]| a.iter().map(|letter| letter.0).eq(b.iter().map(|letter| letter.0));
     let sorted = wanted.iter().any(|letter| mark_order(letter.0).is_some()).then(|| (sort_marks(line), sort_marks(wanted)));
@@ -283,6 +289,22 @@ mod tests {
         assert_eq!(find("12345678needle", "needle"), ["0:8-1:3"]);
         assert_eq!(find("12345678ne\r\nedle", "needle"), [""; 0], "these are two lines");
         assert_eq!(find("123456789中", "9中"), ["0:8-1:1"]);
+    }
+
+    #[test]
+    fn knows_whether_you_see_the_selected_text() {
+        let mut term = printed("one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        assert!(!in_sight(&term), "nothing is selected");
+        go(&mut term, "six", Way::Here);
+        assert!(in_sight(&term));
+        term.scroll_display(Scroll::Top);
+        assert!(!in_sight(&term));
+        go(&mut term, "two", Way::Here);
+        assert!(in_sight(&term));
+        term.scroll_display(Scroll::Bottom);
+        assert!(!in_sight(&term));
+        term.scroll_display(Scroll::Delta(1));
+        assert!(in_sight(&term), "the first row");
     }
 
     #[test]

@@ -120,7 +120,10 @@ struct App {
     selecting: bool,
     /// The mouse button being held: 0, 1 or 2 for left, middle or right.
     held: Option<u8>,
+    /// How often the left button was pressed in one place, when, and where.
     clicks: (u8, Option<Instant>, Point),
+    /// The pane in which you just selected something that belongs to its program.
+    marked: Option<Id>,
     wheel: f64,
     composing: String,
     focused: bool,
@@ -165,6 +168,7 @@ fn main() {
         selecting: false,
         held: None,
         clicks: (0, None, Point::default()),
+        marked: None,
         wheel: 0.0,
         composing: String::new(),
         focused: false,
@@ -439,6 +443,7 @@ impl App {
 
     fn type_text(&mut self, bytes: Vec<u8>) {
         self.help = false;
+        self.marked = None;
         let Some(pane) = self.open.as_ref().map(Open::active) else { return };
         {
             let mut term = pane.engine.lock();
@@ -482,11 +487,16 @@ impl App {
             open.title = title;
         }
         if let Some(text) = self.copied.take() {
-            let count = text.chars().count();
-            self.clipboard.set(text);
-            self.show_note(format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), Duration::from_secs(2));
+            self.copy_text(text);
         }
         None
+    }
+
+    /// Put a text on the clipboard, and say so.
+    fn copy_text(&mut self, text: String) {
+        let count = text.chars().count();
+        self.clipboard.set(text);
+        self.show_note(format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), Duration::from_secs(2));
     }
 
     /// Tell you about programs that need you: with a note while you use this window, or else with
@@ -704,7 +714,35 @@ impl App {
         if !mode.intersects(TermMode::MOUSE_MODE) || !mode.contains(TermMode::SGR_MOUSE) || self.own_mouse() {
             return false;
         }
-        open.panes[&id].send(keys::mouse(button, pressed, self.mods, view.column.0, view.line));
+        // With the right button, Ctrl only says that the click is for the program.
+        let mods = if matches!(button, 2 | 34) { self.mods - ModifiersState::CONTROL } else { self.mods };
+        open.panes[&id].send(keys::mouse(button, pressed, mods, view.column.0, view.line));
+        true
+    }
+
+    /// Copy the text that you see selected, and take the selection away. If there is none, paste.
+    /// The answer is no if the click is for the program in the pane.
+    fn right_click(&mut self) -> bool {
+        let (Some(open), Some((id, ..))) = (&self.open, self.under_mouse()) else { return false };
+        let selected = {
+            let mut term = open.panes[&id].engine.lock();
+            let text = term.selection_to_string().filter(|text| !text.is_empty() && find::in_sight(&term));
+            term.selection = None;
+            text
+        };
+        self.dirty = true;
+        if let Some(text) = selected {
+            self.copy_text(text);
+            return true;
+        }
+        // What you selected in a program, such as Claude Code, is not known here. So that this
+        // does not paste when you want to copy, the program gets the first click after that.
+        let marked = self.marked.take() == Some(id);
+        let uses_mouse = open.panes[&id].mode().intersects(TermMode::MOUSE_MODE);
+        if uses_mouse && !self.own_mouse() && (marked || self.mods.control_key()) {
+            return false;
+        }
+        self.paste();
         true
     }
 
@@ -716,9 +754,13 @@ impl App {
         let (names, room) = open.areas();
         let (x, y) = (self.mouse.x, self.mouse.y);
         // A click closes the help. It also closes the search, unless it is on the field.
-        if std::mem::take(&mut self.help) || self.search.pane.is_some() && self.search.area.contains(x, y) {
+        let help = std::mem::take(&mut self.help);
+        if help || self.search.pane.is_some() && self.search.area.contains(x, y) {
             self.grip = Some(Grip::Done);
             self.dirty = true;
+            if !help && button == MouseButton::Right {
+                self.paste();
+            }
             return;
         }
         self.search.pane = None;
@@ -756,23 +798,34 @@ impl App {
             self.grip = self.grip.take().filter(|_| pressed);
             return;
         }
+        if pressed && button == MouseButton::Right && self.held.is_none() && !self.selecting && self.right_click() {
+            self.grip = Some(Grip::Done);
+            return;
+        }
         if pressed {
             self.held = Some(number);
+        }
+        let under = self.under_mouse();
+        if let (true, MouseButton::Left, Some((.., point, _))) = (pressed, button, under) {
+            let (count, last, at) = self.clicks;
+            let again = at == point && last.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+            self.clicks = (if again { count % 3 + 1 } else { 1 }, Some(Instant::now()), point);
         }
         let used = !self.selecting && self.report_mouse(number, pressed);
         if !pressed {
             self.held = None;
         }
-        if used || button != MouseButton::Left {
+        if button != MouseButton::Left {
+            return;
+        }
+        if used {
+            // Dragging or a double click selects something in most programs.
+            self.marked = under.filter(|under| self.clicks.0 > 1 || self.clicks.2 != under.2).map(|under| under.0);
             return;
         }
         self.selecting = pressed;
-        let (Some(open), Some((id, _, point, side)), true) = (&self.open, self.under_mouse(), pressed) else { return };
-        let (count, last, at) = self.clicks;
-        let again = at == point && last.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
-        let count = if again { count % 3 + 1 } else { 1 };
-        self.clicks = (count, Some(Instant::now()), point);
-        let kind = [SelectionType::Simple, SelectionType::Semantic, SelectionType::Lines][usize::from(count - 1)];
+        let (Some(open), Some((id, _, point, side)), true) = (&self.open, under, pressed) else { return };
+        let kind = [SelectionType::Simple, SelectionType::Semantic, SelectionType::Lines][usize::from(self.clicks.0 - 1)];
         open.panes[&id].engine.lock().selection = Some(Selection::new(kind, point, side));
         self.dirty = true;
     }

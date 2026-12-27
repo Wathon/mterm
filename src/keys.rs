@@ -93,6 +93,7 @@ pub const HELP: [(&str, &[(&str, &str)]); 2] = [
         ("Shift+PageUp / PageDown", "Scroll one page"),
         ("Ctrl+Shift+Home / End", "Go to the top / bottom"),
         ("Alt + drag", "Select text in vim and similar"),
+        ("Right click", "Copy selected text, or paste"),
         ("Win+/", "Show or hide this help"),
     ]),
 ];
@@ -636,7 +637,7 @@ mod tests {
     #[test]
     fn the_help_knows_every_shortcut() {
         let mut helped = std::collections::BTreeSet::new();
-        for (keys, _) in HELP.iter().flat_map(|part| part.1).filter(|line| !line.0.contains("drag")) {
+        for (keys, _) in HELP.iter().flat_map(|part| part.1).filter(|line| !line.0.contains("drag") && !line.0.contains("click")) {
             // After a slash comes a whole shortcut, or only another last key.
             let (first, second) = keys.split_once(" / ").unwrap_or((keys, ""));
             let start = first.rfind('+').map_or(0, |at| at + 1);

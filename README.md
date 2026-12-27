@@ -76,6 +76,12 @@ New tabs, panes and windows open in the folder you are in.
 | Ctrl+Shift+Home / End | | Go to the top / bottom |
 | Double / triple click | | Select a word / line |
 | Alt + drag | Shift + drag | Select text inside vim, htop and similar |
+| Right click | | Copy the selected text. If nothing is selected, paste |
+
+The right click works in all programs, also in those that use the mouse themselves, such
+as Claude Code. If you have just selected text inside such a program, it gets the first
+right click, and the next one pastes. Ctrl + right click is always for the program, for
+example for a menu in tmux.
 
 ### Finding text
 
