@@ -15,7 +15,9 @@ mod text;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event;
@@ -92,6 +94,8 @@ enum Grip {
 struct App {
     /// How the shells reach us.
     proxy: EventLoopProxy<Signal>,
+    /// The file of this program. After an update the system does not know its name any more.
+    program: PathBuf,
     text: Text,
     open: Option<Open>,
     clipboard: Clipboard,
@@ -103,6 +107,8 @@ struct App {
     /// Keys that were already down when the window got the keyboard. X11 can report them as new,
     /// and then one long Ctrl+Shift+W would close window after window.
     held_before: Vec<PhysicalKey>,
+    /// The last key that mterm used itself, until it is let go.
+    own_key: Option<PhysicalKey>,
     /// Whether any key has moved since the window got the keyboard.
     heard_keys: bool,
     mouse: PhysicalPosition<f64>,
@@ -137,6 +143,7 @@ fn main() {
     let text = Text::new().unwrap_or_else(|e| fail(&e));
     let mut app = App {
         proxy: events.create_proxy(),
+        program: std::env::current_exe().unwrap_or_else(|_| "mterm".into()),
         text,
         open: None,
         clipboard: Clipboard::None,
@@ -144,6 +151,7 @@ fn main() {
         told_desktop: Instant::now(),
         mods: ModifiersState::empty(),
         held_before: Vec::new(),
+        own_key: None,
         heard_keys: false,
         mouse: PhysicalPosition::default(),
         pointer: CursorIcon::Default,
@@ -487,12 +495,14 @@ impl App {
             Shortcut::SelectAll => shell::select_all(&mut open.active().engine.lock()),
             Shortcut::Clear => shell::clear(&mut open.active().engine.lock()),
             Shortcut::NewWindow => {
-                if let Ok(program) = std::env::current_exe() {
-                    let mut window = std::process::Command::new(program);
-                    if let Some(folder) = shell::folder(open.active().shell_id) {
-                        window.current_dir(folder);
-                    }
-                    let _ = window.spawn();
+                let mut window = std::process::Command::new(&self.program);
+                if let Some(folder) = shell::folder(open.active().shell_id) {
+                    window.current_dir(folder);
+                }
+                match window.spawn() {
+                    // Wait until it ends, or an empty entry stays in the list of processes.
+                    Ok(mut window) => _ = thread::spawn(move || window.wait()),
+                    Err(e) => self.show_note(format!("Could not open a window: {e}"), Duration::from_secs(4)),
                 }
             }
             Shortcut::NewTab => self.open_pane(None),
@@ -550,16 +560,23 @@ impl App {
             let term = pane.engine.lock();
             (*term.mode(), term.selection.as_ref().is_some_and(|s| !s.is_empty()))
         };
+        // While you hold a key that mterm used itself, and when you let go, it does nothing else.
+        let own = action != Action::Press && self.own_key == Some(event.physical_key);
+        if action == Action::Release && own {
+            self.own_key = None;
+            return;
+        }
         if let Some(shortcut) = keys::shortcut(&press, mode, selected) {
             if action == Action::Press || action == Action::Repeat && shortcut.repeats() {
+                self.own_key = Some(event.physical_key);
                 self.run(shortcut, events);
             }
             return;
         }
         match keys::encode(&press, mode) {
             Some(bytes) if action == Action::Release => pane.send(bytes),
-            Some(bytes) => self.type_text(bytes),
-            None => {}
+            Some(bytes) if !own => self.type_text(bytes),
+            _ => {}
         }
     }
 
@@ -774,11 +791,12 @@ impl App {
             // The desktop uses this name to find mterm.desktop, and with it the icon.
             .with_name("mterm", "mterm")
             .with_inner_size(LogicalSize::new(settings::WINDOW.0, settings::WINDOW.1));
+        self.clipboard = Clipboard::new(events);
         let window = Rc::new(events.create_window(look).map_err(|e| e.to_string())?);
+        self.clipboard.wait();
         window.set_ime_allowed(true);
         let context = softbuffer::Context::new(events.owned_display_handle()).map_err(|e| e.to_string())?;
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
-        self.clipboard = Clipboard::new(&window);
         let metrics = self.text.metrics(settings::FONT_SIZE * window.scale_factor() as f32);
         let (size, text_size) = (window.inner_size(), settings::FONT_SIZE);
         let mut open = Open { window, title: "mterm".into(), surface, size, metrics, text_size, tabs: Tabs::new(0), panes: BTreeMap::new(), opened: 1 };
@@ -865,6 +883,7 @@ impl ApplicationHandler<Signal> for App {
                 }
                 self.follow_click();
                 self.held_before.clear();
+                self.own_key = None;
                 self.heard_keys = false;
                 self.arrange();
             }

@@ -1,7 +1,7 @@
 //! Copy and paste, on both Wayland and X11.
 
+use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use winit::window::Window;
 
 pub enum Clipboard {
     Wayland(smithay_clipboard::Clipboard),
@@ -10,12 +10,24 @@ pub enum Clipboard {
 }
 
 impl Clipboard {
-    /// The result must be dropped before the event loop ends. `App::exiting` does this.
-    pub fn new(window: &Window) -> Self {
-        if let Ok(RawDisplayHandle::Wayland(display)) = window.display_handle().map(|h| h.as_raw()) {
-            return Clipboard::Wayland(wayland(display.display.as_ptr()));
+    /// Do this before you open a window, and call `wait` after it. The result must be dropped
+    /// before the event loop ends. `App::exiting` does this.
+    pub fn new(events: &ActiveEventLoop) -> Self {
+        if let Ok(RawDisplayHandle::Wayland(display)) = events.display_handle().map(|h| h.as_raw()) {
+            let clipboard = Clipboard::Wayland(wayland(display.display.as_ptr()));
+            clipboard.wait();
+            return clipboard;
         }
         arboard::Clipboard::new().map_or(Clipboard::None, Clipboard::X11)
+    }
+
+    /// Wait for the Wayland library, which works in its own thread. It has to register before the
+    /// window shows and gets the keyboard. If it is late, GNOME does not tell it what was copied,
+    /// and pasting does nothing. Its answer to any question means that it has done its work.
+    pub fn wait(&self) {
+        if let Clipboard::Wayland(c) = self {
+            let _ = c.load();
+        }
     }
 
     pub fn get(&mut self) -> Option<String> {
