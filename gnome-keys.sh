@@ -6,7 +6,7 @@ set -eu
 undo="$*"
 case "$undo" in
     '' | undo) ;;
-    *) echo "Use ./gnome-keys.sh or ./gnome-keys.sh undo" >&2; exit 1 ;;
+    *) echo "Use $0 or $0 undo" >&2; exit 1 ;;
 esac
 
 # The group, the setting, and what is left of it.
@@ -44,5 +44,5 @@ fi
 if [ -n "$undo" ]; then
     echo "GNOME has its Win keys back."
 else
-    echo "mterm has the Win keys now. To undo this, run: ./gnome-keys.sh undo"
+    echo "mterm has the Win keys now. To undo this, run: $0 undo"
 fi

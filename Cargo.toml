@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "A terminal that draws Burmese properly and keeps columns lined up"
 license = "MIT"
+repository = "https://github.com/Wathon/mterm"
 publish = false
 
 [dependencies]
@@ -24,3 +25,47 @@ winit = "0.30"
 [profile.release]
 lto = "thin"
 strip = true
+
+# The packages that package.sh builds. mterm loads the libraries for Wayland and X11 while it
+# runs, so the tools cannot find them by themselves.
+[package.metadata.deb]
+maintainer = "Wathon <14103464+Wathon@users.noreply.github.com>"
+section = "x11"
+license-file = ["LICENSE", "0"]
+copyright = "2026 Wathon"
+extended-description = "It runs your normal shell in tabs and panes, with the shortcuts of iTerm2. It also shows what coding agents such as Claude Code are doing."
+depends = "$auto, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, fonts-dejavu-core | fonts-jetbrains-mono | fonts-ubuntu | fonts-liberation"
+recommends = "fonts-noto-core"
+assets = [
+    ["target/release/mterm", "usr/bin/", "755"],
+    ["mterm.desktop", "usr/share/applications/", "644"],
+    ["mterm.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["gnome-keys.sh", "usr/share/mterm/", "755"],
+    ["README.md", "usr/share/doc/mterm/", "644"],
+]
+
+[package.metadata.generate-rpm]
+# Otherwise these folders stay behind, empty, when mterm is removed.
+post_uninstall_script = "rmdir /usr/share/mterm /usr/share/doc/mterm /usr/share/licenses/mterm 2>/dev/null || :"
+assets = [
+    { source = "target/release/mterm", dest = "/usr/bin/mterm", mode = "755" },
+    { source = "mterm.desktop", dest = "/usr/share/applications/mterm.desktop", mode = "644" },
+    { source = "mterm.svg", dest = "/usr/share/icons/hicolor/scalable/apps/mterm.svg", mode = "644" },
+    { source = "gnome-keys.sh", dest = "/usr/share/mterm/gnome-keys.sh", mode = "755" },
+    { source = "README.md", dest = "/usr/share/doc/mterm/README.md", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/mterm/LICENSE", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+"libwayland-client.so.0()(64bit)" = "*"
+"libX11.so.6()(64bit)" = "*"
+"libX11-xcb.so.1()(64bit)" = "*"
+"libxcb.so.1()(64bit)" = "*"
+"libXcursor.so.1()(64bit)" = "*"
+"libXi.so.6()(64bit)" = "*"
+"libxkbcommon.so.0()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"
+"font(dejavusansmono)" = "*"
+
+[package.metadata.generate-rpm.recommends]
+"font(notosansmyanmar)" = "*"

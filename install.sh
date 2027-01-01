@@ -16,20 +16,11 @@ mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
 cp mterm.svg "$data/icons/hicolor/scalable/apps/mterm.svg"
 touch "$data/icons/hicolor" # tells the desktop to look for new icons
 
-# The name of this file must match the window name in src/main.rs. The menu does not look in
-# cargo's folder, so it needs the full path.
-cat > "$data/applications/mterm.desktop" <<END
-[Desktop Entry]
-Type=Application
-Name=mterm
-GenericName=Terminal
-Comment=A small terminal that draws Burmese properly
-Keywords=shell;prompt;command;commandline;Burmese;Myanmar;
-Categories=System;TerminalEmulator;
-Exec="$program"
-TryExec=$program
-Icon=mterm
-X-GNOME-UsesNotifications=true
-END
+# The menu does not look in cargo's folder, so it needs the full path.
+{
+    grep -v '^Exec=\|^TryExec=' mterm.desktop
+    echo "Exec=\"$program\""
+    echo "TryExec=$program"
+} > "$data/applications/mterm.desktop"
 
 echo "mterm is in your app menu."

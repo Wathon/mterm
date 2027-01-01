@@ -3,7 +3,25 @@
 A small, native terminal that draws Burmese properly and still keeps columns
 lined up. It runs your normal shell. No browser inside.
 
-## Install (Ubuntu 24.04 or newer)
+## Install
+
+Download the package from the [Releases page](https://github.com/Wathon/mterm/releases).
+It is for 64-bit Intel and AMD computers. Then, in the folder of the download:
+
+```bash
+sudo apt install ./mterm_*_amd64.deb     # Ubuntu 22.04, Debian 12, or newer
+sudo dnf install ./mterm-*.x86_64.rpm    # Fedora
+```
+
+mterm is then in your app menu. To update, install the newer package the same way. To
+remove it, run `sudo apt remove mterm` or `sudo dnf remove mterm`. If you ran the script
+for GNOME's keys, undo that first (see below).
+
+Zsh needs `setopt COMBINING_CHARS` in `~/.zshrc`.
+
+If something looks wrong on Wayland, try X11 mode: `WAYLAND_DISPLAY= mterm`
+
+### Or build it yourself (Ubuntu 24.04 or newer)
 
 ```bash
 sudo apt install git rustup build-essential pkg-config fonts-noto-core libxkbcommon-x11-0
@@ -16,10 +34,7 @@ cd mterm
 This adds mterm to your app menu. To update later, run `git pull` and then
 `./install.sh` again. To start it from another terminal, run `~/.cargo/bin/mterm`.
 
-Zsh needs `setopt COMBINING_CHARS` in `~/.zshrc`.
-
-If something looks wrong on Wayland, try X11 mode:
-`WAYLAND_DISPLAY= ~/.cargo/bin/mterm`
+If you also install the package, remove this one first, or the app menu keeps starting it.
 
 To remove mterm:
 
@@ -101,12 +116,14 @@ newest text and goes up. Esc closes the search field.
 GNOME takes the keys marked * before mterm can see them. To give them to mterm:
 
 ```bash
-./gnome-keys.sh
+/usr/share/mterm/gnome-keys.sh  # from the package
+./gnome-keys.sh                 # if you built mterm yourself
 ```
 
 This changes the whole desktop: Win+1 to 9 no longer open apps from the dock. You can
 still use Win+M for notifications, Win twice for all apps, Ctrl+Win+D for the desktop,
-and Ctrl+Alt+← / → for workspaces. `./gnome-keys.sh undo` gives all keys back to GNOME.
+and Ctrl+Alt+← / → for workspaces. The same script with `undo`
+after it gives all keys back to GNOME.
 
 GNOME also moves windows with Win and the arrows, so scrolling uses Ctrl+Shift.
 Ctrl+Shift+- is left alone because it means "undo" in Claude Code and in shells.
@@ -159,6 +176,9 @@ This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs
 | `src/notify.rs` | Shows notifications on the desktop |
 | `src/main.rs` | The window, mouse and events |
 | `install.sh` | Installs mterm and adds it to the app menu |
+| `mterm.desktop`, `mterm.svg` | The entry in the app menu, and its icon |
+| `package.sh` | Builds the .deb and .rpm packages. `Cargo.toml` says what is in them |
+| `.github/workflows/release.yml` | Builds the packages on GitHub, and publishes them for each version |
 | `gnome-keys.sh` | Gives mterm the Win keys that GNOME uses |
 
 Libraries doing the heavy work: `alacritty_terminal` (the terminal engine from

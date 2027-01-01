@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=mterm
+GenericName=Terminal
+Comment=A small terminal that draws Burmese properly
+Keywords=shell;prompt;command;commandline;Burmese;Myanmar;
+Categories=System;TerminalEmulator;
+Exec=mterm
+TryExec=mterm
+Icon=mterm
+X-GNOME-UsesNotifications=true
