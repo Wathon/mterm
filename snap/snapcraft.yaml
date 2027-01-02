@@ -1,0 +1,69 @@
+# Builds the snap package: run `snapcraft pack` in the project's folder. It builds from what is
+# committed.
+name: mterm
+adopt-info: mterm # the version comes from Cargo.toml
+title: mterm
+summary: A terminal that draws Burmese properly and keeps columns lined up
+description: |
+  A small, native terminal that draws Burmese properly and still keeps columns lined up.
+  It runs your normal shell in tabs and panes, with the shortcuts of iTerm2. It also shows
+  what coding agents such as Claude Code are doing.
+license: MIT
+website: https://github.com/Wathon/mterm
+source-code: https://github.com/Wathon/mterm
+issues: https://github.com/Wathon/mterm/issues
+contact: https://github.com/Wathon/mterm/issues
+icon: mterm.svg
+
+base: core24
+grade: stable
+# A terminal runs all the programs of the system, so it cannot be closed in.
+confinement: classic
+
+platforms:
+  amd64:
+
+apps:
+  mterm:
+    command: bin/start
+    desktop: usr/share/applications/mterm.desktop
+
+lint:
+  ignore:
+    # mterm loads them while it runs, so the check thinks that nothing uses them.
+    - library:
+        - usr/lib/*/lib*.so*
+
+parts:
+  mterm:
+    plugin: rust
+    source: .
+    source-type: git # leaves out target/
+    rust-channel: stable
+    build-attributes: [enable-patchelf]
+    build-environment:
+      # mterm loads the libraries for Wayland and X11 while it runs. This is where they are.
+      - RUSTFLAGS: -C link-arg=-Wl,-rpath,\$ORIGIN/../usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR
+    stage-packages:
+      - libwayland-client0
+      - libx11-6
+      - libx11-xcb1
+      - libxcb1
+      - libxcursor1
+      - libxi6
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+    override-build: |
+      craftctl default
+      craftctl set version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+      install -D snap/local/start "$CRAFT_PART_INSTALL/bin/start"
+      install -Dm644 -t "$CRAFT_PART_INSTALL/usr/share/applications" mterm.desktop
+      install -D -t "$CRAFT_PART_INSTALL/usr/share/mterm" gnome-keys.sh
+      install -Dm644 -t "$CRAFT_PART_INSTALL/usr/share/doc/mterm" LICENSE README.md
+    prime:
+      - bin/mterm
+      - bin/start
+      - usr/lib/*/lib*.so.*
+      - usr/share/applications/mterm.desktop
+      - usr/share/mterm
+      - usr/share/doc

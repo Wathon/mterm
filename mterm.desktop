@@ -8,4 +8,5 @@ Categories=System;TerminalEmulator;
 Exec=mterm
 TryExec=mterm
 Icon=mterm
+StartupWMClass=mterm
 X-GNOME-UsesNotifications=true

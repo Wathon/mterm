@@ -1,0 +1,6 @@
+#!/bin/sh
+# Starts mterm in the snap. Without this, every program in the terminal would get the snap's
+# own settings, and could take itself for a part of mterm.
+program="$SNAP/bin/mterm"
+unset $(env | sed -n 's/^\(SNAP[A-Z_]*\)=.*/\1/p')
+exec "$program" "$@"

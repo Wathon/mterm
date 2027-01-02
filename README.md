@@ -188,6 +188,7 @@ This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs
 | `.github/workflows/release.yml` | Builds the packages on GitHub, and publishes them for each version |
 | `apt-list.sh` | Makes the signed package list for apt |
 | `.github/workflows/apt.yml` | Puts that list on GitHub Pages after each release |
+| `snap/` | Builds the snap package, which is not in the Snap Store yet |
 | `gnome-keys.sh` | Gives mterm the Win keys that GNOME uses |
 
 Libraries doing the heavy work: `alacritty_terminal` (the terminal engine from
