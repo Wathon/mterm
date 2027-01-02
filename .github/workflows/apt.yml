@@ -1,0 +1,46 @@
+# Puts the newest release on GitHub Pages as a signed package list for apt. It needs the
+# secret APT_SIGNING_KEY. apt-list.sh says more.
+name: apt list
+
+on:
+  workflow_run: # after a release
+    workflows: [Packages]
+    types: [completed]
+  push:
+    branches: [main]
+    paths: [apt-list.sh, .github/workflows/apt.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: apt-list
+
+jobs:
+  publish:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y apt-utils
+      - name: Download the newest release
+        run: gh release download --pattern '*.deb' --dir packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: ./apt-list.sh packages site
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+      - id: pages
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

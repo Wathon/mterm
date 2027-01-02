@@ -5,17 +5,24 @@ lined up. It runs your normal shell. No browser inside.
 
 ## Install
 
-Download the package from the [Releases page](https://github.com/Wathon/mterm/releases).
-It is for 64-bit Intel and AMD computers. Then, in the folder of the download:
+The packages are for 64-bit Intel and AMD computers. mterm is then in your app menu.
+
+**Ubuntu 22.04, Debian 12, or newer:**
 
 ```bash
-sudo apt install ./mterm_*_amd64.deb     # Ubuntu 22.04, Debian 12, or newer
-sudo dnf install ./mterm-*.x86_64.rpm    # Fedora
+sudo wget -O /etc/apt/sources.list.d/mterm.sources https://wathon.github.io/mterm/mterm.sources
+sudo apt update
+sudo apt install mterm
 ```
 
-mterm is then in your app menu. To update, install the newer package the same way. To
-remove it, run `sudo apt remove mterm` or `sudo dnf remove mterm`. If you ran the script
-for GNOME's keys, undo that first (see below).
+New versions then come with your other updates.
+
+**Fedora:** download the `.rpm` from the [Releases page](https://github.com/Wathon/mterm/releases)
+and run `sudo dnf install ./mterm-*.x86_64.rpm` in that folder. To update, do the same with
+the newer file.
+
+To remove mterm, run `sudo apt remove mterm` and `sudo rm /etc/apt/sources.list.d/mterm.sources`,
+or `sudo dnf remove mterm`. If you ran the script for GNOME's keys, undo that first (see below).
 
 Zsh needs `setopt COMBINING_CHARS` in `~/.zshrc`.
 
@@ -179,6 +186,8 @@ This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs
 | `mterm.desktop`, `mterm.svg` | The entry in the app menu, and its icon |
 | `package.sh` | Builds the .deb and .rpm packages. `Cargo.toml` says what is in them |
 | `.github/workflows/release.yml` | Builds the packages on GitHub, and publishes them for each version |
+| `apt-list.sh` | Makes the signed package list for apt |
+| `.github/workflows/apt.yml` | Puts that list on GitHub Pages after each release |
 | `gnome-keys.sh` | Gives mterm the Win keys that GNOME uses |
 
 Libraries doing the heavy work: `alacritty_terminal` (the terminal engine from
