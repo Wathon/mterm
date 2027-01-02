@@ -94,6 +94,7 @@ pub const HELP: [(&str, &[(&str, &str)]); 2] = [
         ("Ctrl+Shift+Home / End", "Go to the top / bottom"),
         ("Alt + drag", "Select text in vim and similar"),
         ("Right click", "Copy selected text, or paste"),
+        ("Ctrl + click", "Open a link"),
         ("Win+/", "Show or hide this help"),
     ]),
 ];

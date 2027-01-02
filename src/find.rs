@@ -125,6 +125,29 @@ fn sort_marks(letters: &[Letter]) -> Vec<Letter> {
     sorted
 }
 
+/// Whether the line in a row is too long for it and goes on in the next one.
+pub fn goes_on(grid: &Grid<Cell>, row: Line) -> bool {
+    row < grid.bottommost_line() && grid[row][grid.last_column()].flags.contains(Flags::WRAPLINE)
+}
+
+/// Every letter and mark in a row, with its cell.
+pub fn letters(grid: &Grid<Cell>, row: Line, mut each: impl FnMut(char, Point)) {
+    let cells = &grid[row];
+    for (column, cell) in cells[..cells.line_length()].iter().enumerate() {
+        if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            let at = Point::new(row, Column(column));
+            each(cell.c, at);
+            cell.zerowidth().unwrap_or_default().iter().for_each(|mark| each(*mark, at));
+        }
+    }
+}
+
+/// The same place up to the end of its last letter, which can be two cells wide.
+pub fn whole(grid: &Grid<Cell>, (first, mut last): Place) -> Place {
+    last.column += usize::from(grid[last].flags.contains(Flags::WIDE_CHAR));
+    (first, last)
+}
+
 /// Every place with a text in these rows, and in the rest of the long lines that they are a part
 /// of. Capital letters count only if the text has one, as in iTerm2.
 fn places(grid: &Grid<Cell>, text: &str, rows: RangeInclusive<Line>) -> Vec<Place> {
@@ -134,26 +157,14 @@ fn places(grid: &Grid<Cell>, text: &str, rows: RangeInclusive<Line>) -> Vec<Plac
     if wanted.is_empty() {
         return places;
     }
-    // Whether a line is too long for its row and goes on in the next one.
-    let goes_on = |row: Line| row < grid.bottommost_line() && grid[row][grid.last_column()].flags.contains(Flags::WRAPLINE);
     let mut row = *rows.start();
-    while row > grid.topmost_line() && goes_on(row - 1) {
+    while row > grid.topmost_line() && goes_on(grid, row - 1) {
         row -= 1;
     }
     while row <= *rows.end() || !line.is_empty() {
-        let cells = &grid[row];
-        for (column, cell) in cells[..cells.line_length()].iter().enumerate() {
-            if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                let at = Point::new(row, Column(column));
-                add(&mut line, cell.c, at, exact);
-                cell.zerowidth().unwrap_or_default().iter().for_each(|mark| add(&mut line, *mark, at, exact));
-            }
-        }
-        if !goes_on(row) {
-            for (first, mut last) in places_in(&line, &wanted) {
-                last.column += usize::from(grid[last].flags.contains(Flags::WIDE_CHAR));
-                places.push((first, last));
-            }
+        letters(grid, row, |letter, at| add(&mut line, letter, at, exact));
+        if !goes_on(grid, row) {
+            places.extend(places_in(&line, &wanted).into_iter().map(|place| whole(grid, place)));
             line.clear();
         }
         row += 1;

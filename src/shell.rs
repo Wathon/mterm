@@ -75,7 +75,7 @@ impl EventedReadWrite for Connection {
     type Reader = ListeningReader;
     type Writer = File;
 
-    /// One of the two places with unsafe code in this project. The engine asks for a function
+    /// One of the three places with unsafe code in this project. The engine asks for a function
     /// like this, and this one only calls the engine's own.
     #[allow(unsafe_code)]
     unsafe fn register(&mut self, poller: &Arc<Poller>, interest: polling::Event, mode: PollMode) -> io::Result<()> {

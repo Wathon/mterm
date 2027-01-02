@@ -1,10 +1,12 @@
 //! A terminal that draws Burmese properly and keeps columns lined up.
-#![deny(unsafe_code)] // two exceptions, in clipboard.rs and shell.rs
+#![deny(unsafe_code)] // three exceptions, in clipboard.rs, front.rs and shell.rs
 
 mod burmese;
 mod clipboard;
 mod find;
+mod front;
 mod keys;
+mod links;
 mod notify;
 mod pane;
 mod screen;
@@ -39,6 +41,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 use crate::clipboard::Clipboard;
 use crate::find::{Search, Way};
 use crate::keys::{Action, Press, Shortcut};
+use crate::links::Link;
 use crate::notify::{Notice, Reply};
 use crate::pane::Pane;
 use crate::screen::{Canvas, Frame, Label};
@@ -59,6 +62,9 @@ const TELL_AGAIN: Duration = Duration::from_secs(5);
 /// When a program may have ended, look this much later. A shell is also in front for a moment
 /// between two commands.
 const LOOK_LATER: Duration = Duration::from_millis(250);
+
+/// After you opened a link, do not open another one for this long. Some people double-click.
+const OPEN_AGAIN: Duration = Duration::from_millis(500);
 
 /// What other threads tell the main loop.
 enum Signal {
@@ -115,7 +121,13 @@ struct App {
     /// Whether any key has moved since the window got the keyboard.
     heard_keys: bool,
     mouse: PhysicalPosition<f64>,
+    /// Whether the mouse is in the window.
+    mouse_inside: bool,
     pointer: CursorIcon,
+    /// The link that a click would open, and its pane.
+    link: Option<(Id, Link)>,
+    /// When you last opened a link.
+    opened_link: Option<Instant>,
     grip: Option<Grip>,
     selecting: bool,
     /// The mouse button being held: 0, 1 or 2 for left, middle or right.
@@ -163,7 +175,10 @@ fn main() {
         own_key: None,
         heard_keys: false,
         mouse: PhysicalPosition::default(),
+        mouse_inside: false,
         pointer: CursorIcon::Default,
+        link: None,
+        opened_link: None,
         grip: None,
         selecting: false,
         held: None,
@@ -707,6 +722,49 @@ impl App {
         Some((id, view, point, side))
     }
 
+    /// The link under the mouse, while you hold Ctrl. Nothing that a click would do first may be in
+    /// the way.
+    fn link_under_mouse(&self) -> Option<(Id, Link)> {
+        let open = self.open.as_ref()?;
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        let ready = self.focused && self.mouse_inside && self.mods.control_key() && self.grip.is_none() && self.held.is_none() && !self.selecting;
+        let covered = self.help || self.search.pane.is_some() && self.search.area.contains(x, y) || open.tabs.line_at(x, y, open.room()).is_some();
+        if !ready || covered {
+            return None;
+        }
+        let (id, view, ..) = self.under_mouse()?;
+        Some((id, links::at(&open.panes[&id].engine.lock(), view)?))
+    }
+
+    /// Show what the mouse would do here: open a link, or move a line between panes.
+    fn look_under_mouse(&mut self) {
+        let link = self.link_under_mouse();
+        self.dirty |= link != self.link;
+        self.link = link;
+        let Some(open) = &self.open else { return };
+        let pointer = match open.tabs.line_at(self.mouse.x, self.mouse.y, open.room()) {
+            _ if self.link.is_some() => CursorIcon::Pointer,
+            Some((_, true)) => CursorIcon::ColResize,
+            Some((_, false)) => CursorIcon::RowResize,
+            None => CursorIcon::Default,
+        };
+        if pointer != std::mem::replace(&mut self.pointer, pointer) {
+            open.window.set_cursor(pointer);
+        }
+    }
+
+    /// Open the link that is shown under the mouse. The answer is whether there is one.
+    fn open_link(&mut self) -> bool {
+        let (Some(open), Some((_, link))) = (&self.open, &self.link) else { return false };
+        if self.opened_link.is_none_or(|at| at.elapsed() > OPEN_AGAIN) {
+            self.opened_link = Some(Instant::now());
+            if let Err(e) = links::open(&link.address, front::token(&open.window)) {
+                self.show_note(format!("Could not open the link: {e}"), Duration::from_secs(4));
+            }
+        }
+        true
+    }
+
     /// Tell a program such as vim or htop about the mouse.
     fn report_mouse(&self, button: u8, pressed: bool) -> bool {
         let (Some(open), Some((id, view, ..))) = (&self.open, self.under_mouse()) else { return false };
@@ -798,7 +856,8 @@ impl App {
             self.grip = self.grip.take().filter(|_| pressed);
             return;
         }
-        if pressed && button == MouseButton::Right && self.held.is_none() && !self.selecting && self.right_click() {
+        let free = pressed && self.held.is_none() && !self.selecting;
+        if free && (button == MouseButton::Right && self.right_click() || button == MouseButton::Left && self.open_link()) {
             self.grip = Some(Grip::Done);
             return;
         }
@@ -832,21 +891,14 @@ impl App {
 
     fn mouse_moved(&mut self, to: PhysicalPosition<f64>) {
         let before = self.under_mouse();
-        self.mouse = to;
+        (self.mouse, self.mouse_inside) = (to, true);
+        self.look_under_mouse();
         let under = self.under_mouse();
         let Some(open) = &mut self.open else { return };
         let room = open.room();
         if let Some(Grip::Line(line)) = self.grip {
             open.tabs.drag_line(line, (to.x, to.y), room);
             return self.arrange();
-        }
-        let pointer = match open.tabs.line_at(to.x, to.y, room) {
-            Some((_, true)) => CursorIcon::ColResize,
-            Some((_, false)) => CursorIcon::RowResize,
-            None => CursorIcon::Default,
-        };
-        if pointer != std::mem::replace(&mut self.pointer, pointer) {
-            open.window.set_cursor(pointer);
         }
         let Some((id, view, point, side)) = under else { return };
         if self.selecting {
@@ -893,6 +945,8 @@ impl App {
     }
 
     fn draw(&mut self) {
+        // What is under the mouse may have changed without the mouse.
+        self.look_under_mouse();
         let Some(open) = &mut self.open else { return };
         self.dirty = false;
         self.drawn = Instant::now();
@@ -904,7 +958,8 @@ impl App {
         for (id, area) in open.tabs.places(room) {
             let typing = id == active && !searching;
             let search = (id == active && searching).then_some(&*self.search.text);
-            let frame = open.panes[&id].frame(id == active, self.focused && !searching, if typing { &self.composing } else { "" }, search);
+            let link = self.link.as_ref().filter(|link| link.0 == id).map_or(&[][..], |link| &link.1.places);
+            let frame = open.panes[&id].frame(id == active, self.focused && !searching, if typing { &self.composing } else { "" }, search, link);
             if typing {
                 open.show_input_method(area, (pad, pad), &frame);
             }
@@ -946,6 +1001,11 @@ impl App {
         for (tab, (area, label)) in labels.iter().enumerate() {
             canvas.area = *area;
             screen::draw_tab(&mut canvas, &mut self.text, &open.metrics, size, pad, label, tab == open.tabs.shown());
+        }
+        if let Some((_, link)) = &self.link {
+            canvas.area = room;
+            let down = self.mouse.y < f64::from(room.y + room.height) - 3.0 * f64::from(open.metrics.cell_height);
+            screen::draw_address(&mut canvas, &mut self.text, &open.metrics, size, pad, &link.address, down);
         }
         if let Some(field) = &field {
             screen::draw_box(&mut canvas, self.search.area);
@@ -1067,7 +1127,10 @@ impl ApplicationHandler<Signal> for App {
                 self.heard_keys = false;
                 self.arrange();
             }
-            WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
+            WindowEvent::ModifiersChanged(mods) => {
+                self.mods = mods.state();
+                self.look_under_mouse();
+            }
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 let (key, pressed) = (event.physical_key, event.state.is_pressed());
                 // X11 usually lists the keys that were already down. If it did not, the first key
@@ -1099,6 +1162,10 @@ impl ApplicationHandler<Signal> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
+            WindowEvent::CursorLeft { .. } => {
+                self.mouse_inside = false;
+                self.look_under_mouse();
+            }
             WindowEvent::MouseInput { state, button, .. } => self.mouse_button(state, button, events),
             WindowEvent::MouseWheel { delta, .. } => self.scroll(delta),
             _ => {}

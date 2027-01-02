@@ -800,6 +800,8 @@ dependencies = [
  "softbuffer",
  "swash",
  "unicode-width",
+ "wayland-client",
+ "wayland-protocols",
  "winit",
 ]
 

@@ -114,6 +114,7 @@ New tabs, panes and windows open in the folder you are in.
 | Double / triple click | | Select a word / line |
 | Alt + drag | Shift + drag | Select text inside vim, htop and similar |
 | Right click | | Copy the selected text. If nothing is selected, paste |
+| Ctrl + click | | Open a link in your browser |
 
 The right click works in all programs, also in those that use the mouse themselves, such
 as Claude Code. If you have just selected text inside such a program, it gets the first
@@ -133,6 +134,17 @@ newest text and goes up. Esc closes the search field.
   they show. In Claude Code's full-screen mode, press Ctrl+O and then `/` to search the
   whole conversation, or Ctrl+O and then `[` to search it with Win+F.
 
+### Opening links
+
+Hold Ctrl and move the mouse over a web address. mterm underlines it and shows at the
+bottom where it leads. Click to open it in your browser.
+
+- This also works in programs that use the mouse themselves, such as Claude Code.
+- It works for links that are hidden behind other words, and for long addresses that go
+  on in the next row.
+- Burmese text right after an address is not a part of it, as in `https://example.com/docsကို`.
+- Only web addresses open (`https` and `http`). Links to files do not.
+
 ### Keys that GNOME takes
 
 GNOME takes the keys marked * before mterm can see them. To give them to mterm:
@@ -147,7 +159,8 @@ still use Win+M for notifications, Win twice for all apps, Ctrl+Win+D for the de
 and Ctrl+Alt+← / → for workspaces. The same script with `undo`
 after it gives all keys back to GNOME.
 
-GNOME also moves windows with Win and the arrows, so scrolling uses Ctrl+Shift.
+GNOME also moves windows with Win and the arrows, so scrolling uses Ctrl+Shift. It moves
+them with Win and the mouse too, so links open with Ctrl.
 Ctrl+Shift+- is left alone because it means "undo" in Claude Code and in shells.
 Programs that fill the screen, such as vim, get the scrolling keys themselves.
 
@@ -191,6 +204,8 @@ This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs
 | `src/tabs.rs` | The tabs, and where the panes in each of them go |
 | `src/pane.rs` | One pane: a shell and what it shows |
 | `src/find.rs` | Finds text in a pane and its history |
+| `src/links.rs` | Finds web addresses in a pane, and opens them in your browser |
+| `src/front.rs` | Lets the browser come to the front on Wayland |
 | `src/keys.rs` | The shortcuts and their help. Turns other keys into bytes, and cleans pasted text |
 | `src/clipboard.rs` | Copy and paste on Wayland and X11 |
 | `src/shell.rs` | Starts the shell, and listens to what programs in it print |
@@ -214,12 +229,17 @@ drawing), `winit` and `softbuffer` (the window).
 
 ## Security
 
-- All of this project's own code is safe Rust, except in two small places: one in
-  `clipboard.rs`, and one in `shell.rs` that lets mterm hear what agents say. The
-  libraries contain some unsafe code of their own.
+- All of this project's own code is safe Rust, except in three small places: one in
+  `clipboard.rs`, one in `shell.rs` that lets mterm hear what agents say, and one in
+  `front.rs` that lets your browser come to the front. The libraries contain some unsafe
+  code of their own.
 - Programs in the terminal, including ones on servers you connect to, can put
   text on your clipboard, but only from the pane you are typing in, and mterm shows
   a note each time. They cannot ask mterm what is on it.
+- A program can hide one address behind another. So mterm opens a link only when you
+  click it with Ctrl, and while you hold Ctrl it shows where the link really goes, or
+  the start of it if it is long. It opens web addresses only, because other kinds can
+  start programs on your computer.
 - Any program can say that it is an agent that waits for you, and choose its name and
   words. So the text of a notification starts with the folder it comes from, and with
   the tab if there are several. A window shows at most one every 5 seconds, without
@@ -245,12 +265,14 @@ that is no longer maintained.
 - A long Burmese word can split in the middle of a syllable at the right edge.
 - Long phrases are squeezed to roughly 80-85% width, and short ones may be
   widened by up to 15% (`MAX_STRETCH`).
-- No clickable links yet. Search finds plain text, not patterns (regular expressions).
+- If a program breaks a long address into several lines itself, only the line you click
+  opens, unless the program marks it as a link. Claude Code does.
+- Search finds plain text, not patterns (regular expressions).
 - If several mterm windows are open, a click on a notification brings the one you used
   last to the front. That may be a different one.
 - Drawing uses the processor, not the graphics card.
 - Programs that count Burmese differently from Linux will put the cursor in the
   wrong place.
 
-`cargo test` checks the fitting, keyboard, paste, search, tab, pane, status and
+`cargo test` checks the fitting, keyboard, paste, search, link, tab, pane, status and
 notification rules.

@@ -14,7 +14,7 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, CursorShape as EngineCursor, NamedColor, Rgb};
 
-use crate::find;
+use crate::find::{self, Place};
 use crate::screen::{Cell, CursorShape, Frame, Look, mix};
 use crate::settings;
 use crate::shell::{self, Engine, Listener, Size};
@@ -143,13 +143,14 @@ impl Pane {
 
     /// Copy what is on screen out of the engine, so the shell is not held up while we draw.
     /// Text fades in every pane but the active one, to show where your typing goes. `search` is
-    /// a text to mark in all places.
-    pub fn frame(&self, active: bool, focused: bool, composing: &str, search: Option<&str>) -> Frame {
+    /// a text to mark in all places, and `link` is the text of a link to underline.
+    pub fn frame(&self, active: bool, focused: bool, composing: &str, search: Option<&str>, link: &[Place]) -> Frame {
         let term = self.engine.lock();
         let content = term.renderable_content();
         let offset = content.display_offset as i32;
         let mut found = search.map_or(Vec::new(), |text| find::in_view(&term, text)).into_iter().peekable();
         let here = find::selected(&term);
+        let mut link = link.iter().peekable();
         let faded = |c: u32| if active { c } else { mix(c, settings::BACKGROUND, settings::FADE) };
         let mut frame = Frame {
             columns: self.size.columns,
@@ -175,6 +176,8 @@ impl Pane {
             } else {
                 content.selection.filter(|s| s.contains(item.point)).map(|_| settings::SELECTION)
             };
+            while link.next_if(|place| place.1 < item.point).is_some() {}
+            let linked = link.peek().is_some_and(|place| place.0 <= item.point);
             let hidden = flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN);
             frame.cells.push(Cell {
                 letter: if hidden { ' ' } else { cell.c },
@@ -183,7 +186,7 @@ impl Pane {
                     colour: faded(fg),
                     bold: flags.contains(Flags::BOLD),
                     italic: flags.contains(Flags::ITALIC),
-                    underline: flags.intersects(Flags::ALL_UNDERLINES),
+                    underline: linked || flags.intersects(Flags::ALL_UNDERLINES),
                     strike: flags.contains(Flags::STRIKEOUT),
                 },
                 background: faded(bg),

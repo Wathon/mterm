@@ -416,6 +416,17 @@ pub fn draw_note(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, p
     Painter { canvas, text, size }.run(&shaped, x + cw, padding + m.baseline, size, (1.0, 1.0), look);
 }
 
+/// Say where a link goes, in the bottom left corner as browsers do, or else at the top.
+pub fn draw_address(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, padding: f32, address: &str, down: bool) {
+    let room = canvas.area;
+    let columns = (room.width as f32 - padding * 2.0) / m.cell_width as f32;
+    let cells = name_cells(address, columns as usize, settings::FOREGROUND);
+    let width = (cells.len() as u32 * m.cell_width + padding as u32 * 2).min(room.width);
+    let height = (m.cell_height + padding as u32).min(room.height);
+    draw_box(canvas, Area { x: room.x, y: if down { room.y + room.height - height } else { room.y }, width, height });
+    draw(canvas, text, m, size, (padding, (padding / 2.0).floor()), &Frame { columns: cells.len(), cells, ..Frame::default() });
+}
+
 fn draw_cursor(canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32, shape: CursorShape, see_through: bool) {
     let colour = settings::CURSOR;
     match shape {
@@ -465,6 +476,10 @@ mod tests {
             draw(&mut canvas, &mut text, &m, SIZE, corner, &frame);
         }
         draw_note(&mut canvas, &mut text, &m, SIZE, 8.0, "This message is too long for such a small pane.");
+        for down in [true, false] {
+            canvas.area = area;
+            draw_address(&mut canvas, &mut text, &m, SIZE, 8.0, "https://example.com/a/long/address", down);
+        }
         let inside = |i: usize| area.contains((i % width) as f64, (i / width) as f64);
         assert!(pixels.iter().enumerate().all(|(i, &p)| inside(i) || p == 1));
         assert!(pixels.iter().enumerate().any(|(i, &p)| inside(i) && p != 1));

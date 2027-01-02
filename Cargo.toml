@@ -19,6 +19,8 @@ smithay-clipboard = "0.7.3"
 softbuffer = "0.4"
 swash = "0.2"
 unicode-width = "0.2"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 winit = "0.30"
 
@@ -35,7 +37,7 @@ license-file = ["LICENSE", "0"]
 copyright = "2026 Wathon"
 extended-description = "It runs your normal shell in tabs and panes, with the shortcuts of iTerm2. It also shows what coding agents such as Claude Code are doing."
 depends = "$auto, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, fonts-dejavu-core | fonts-jetbrains-mono | fonts-ubuntu | fonts-liberation"
-recommends = "fonts-noto-core"
+recommends = "fonts-noto-core, xdg-utils"
 assets = [
     ["target/release/mterm", "usr/bin/", "755"],
     ["mterm.desktop", "usr/share/applications/", "644"],
@@ -69,3 +71,4 @@ assets = [
 
 [package.metadata.generate-rpm.recommends]
 "font(notosansmyanmar)" = "*"
+xdg-utils = "*" # opens links

@@ -47,7 +47,7 @@ impl Clipboard {
     }
 }
 
-/// One of the two places with unsafe code in this project. This one hands the
+/// One of the three places with unsafe code in this project. This one hands the
 /// window's own Wayland connection to the clipboard library.
 #[allow(unsafe_code)]
 fn wayland(display: *mut std::ffi::c_void) -> smithay_clipboard::Clipboard {

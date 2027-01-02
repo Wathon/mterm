@@ -200,14 +200,16 @@ fn text(value: Option<&str>, longest: usize, longest_decoded: usize) -> Option<O
     Some(Some(visible(&text)).filter(|text| !text.trim().is_empty()))
 }
 
-/// Leave out characters that you cannot see or that turn text around. With them, a program could
-/// make a message look as if it said something else.
+/// Whether you cannot see a character, or it turns text around. With these, a program could make a
+/// text look as if it said something else.
+pub fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
+        || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Leave out such characters.
 pub fn visible(text: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
-            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
-    };
     text.chars().filter(|c| !hidden(*c)).collect()
 }
 
