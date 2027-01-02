@@ -1,219 +1,197 @@
-//! The menu bar at the top of the window: what mterm can do, in iTerm2's menus and with its
-//! names.
+//! The menu behind the button in the title bar. It looks like the one in Ubuntu's terminal.
 
 use crate::keys::Shortcut;
-use crate::screen::{Canvas, Cell, Frame, blank, draw, draw_box, mix, name_cells};
+use crate::screen::{Canvas, Frame, draw, line, mix, name_cells, round_box};
 use crate::settings;
 use crate::tabs::Area;
-use crate::text::{Metrics, Text};
+use crate::text::Text;
 
-/// A line of a menu: its name, its keys, and what it does.
+/// What is in the menu: its name, its keys, and what it does.
 type Item = (&'static str, &'static str, Shortcut);
 
-/// The menus. Between the parts of a menu there is a line.
-const MENUS: [(&str, &[&[Item]]); 5] = [
-    ("Shell", &[
-        &[("New window", "Win+N", Shortcut::NewWindow), ("New tab", "Win+T", Shortcut::NewTab)],
-        &[
-            ("Split vertically", "Win+D", Shortcut::Split { side_by_side: true }),
-            ("Split horizontally", "Win+Shift+D", Shortcut::Split { side_by_side: false }),
-        ],
-        &[
-            ("Close pane", "Win+W", Shortcut::ClosePane),
-            ("Close tab", "Win+Alt+W", Shortcut::CloseTab),
-            ("Close window", "Win+Shift+W", Shortcut::CloseWindow),
-        ],
-    ]),
-    ("Edit", &[
-        &[("Copy", "Win+C", Shortcut::Copy), ("Paste", "Win+V", Shortcut::Paste), ("Select all", "Win+A", Shortcut::SelectAll)],
-        &[("Clear buffer", "Win+K", Shortcut::Clear)],
-        &[
-            ("Find", "Win+F", Shortcut::Find),
-            ("Find next", "Win+G", Shortcut::FindNext { up: true }),
-            ("Find previous", "Win+Shift+G", Shortcut::FindNext { up: false }),
-            ("Use selection for find", "Win+E", Shortcut::FindSelected),
-        ],
-    ]),
-    ("View", &[
-        &[("Full screen", "Win+Enter", Shortcut::FullScreen), ("Maximize active pane", "Win+Shift+Enter", Shortcut::CoverPanes)],
-        &[
-            ("Make text bigger", "Win++", Shortcut::BiggerText),
-            ("Make text normal size", "Win+0", Shortcut::NormalText),
-            ("Make text smaller", "Win+-", Shortcut::SmallerText),
-        ],
-    ]),
-    ("Window", &[
-        &[
-            ("Select next tab", "Win+Shift+]", Shortcut::NextTab { forwards: true }),
-            ("Select previous tab", "Win+Shift+[", Shortcut::NextTab { forwards: false }),
-        ],
-        &[
-            ("Select next pane", "Win+]", Shortcut::NextPane { forwards: true }),
-            ("Select previous pane", "Win+[", Shortcut::NextPane { forwards: false }),
-        ],
-    ]),
-    ("Help", &[&[("Shortcuts", "Win+/", Shortcut::Help)]]),
+/// The parts of the menu, with a line between them. The first is one row, for the text size.
+const PARTS: [&[Item]; 7] = [
+    &[("-", "Win+-", Shortcut::SmallerText), ("100%", "Win+0", Shortcut::NormalText), ("+", "Win++", Shortcut::BiggerText)],
+    &[("New Tab", "Win+T", Shortcut::NewTab), ("New Window", "Win+N", Shortcut::NewWindow)],
+    &[
+        ("Split Vertically", "Win+D", Shortcut::Split { side_by_side: true }),
+        ("Split Horizontally", "Win+Shift+D", Shortcut::Split { side_by_side: false }),
+        ("Maximize Pane", "Win+Shift+Enter", Shortcut::CoverPanes),
+    ],
+    &[
+        ("Copy", "Win+C", Shortcut::Copy),
+        ("Paste", "Win+V", Shortcut::Paste),
+        ("Find", "Win+F", Shortcut::Find),
+        ("Clear", "Win+K", Shortcut::Clear),
+    ],
+    &[("Full Screen", "Win+Enter", Shortcut::FullScreen)],
+    &[("Close Pane", "Win+W", Shortcut::ClosePane), ("Close Tab", "Win+Alt+W", Shortcut::CloseTab)],
+    &[("Keyboard Shortcuts", "Win+/", Shortcut::Help), ("About mterm", "", Shortcut::About)],
 ];
+/// How many of the items are in the row for the text size.
+const SIZES: usize = PARTS[0].len();
 
-/// What there is to work with now. The menus show in grey what would have no effect.
+// Sizes in the menu, on a screen with normal scaling.
+const LETTERS: f32 = 14.5;
+const ROW: f32 = 30.0;
+const SIZES_ROW: f32 = 42.0;
+const BETWEEN: f32 = 11.0;
+const MARGIN: f32 = 7.0;
+const SIDE: f32 = 18.0;
+
+/// What there is to work with now. The menu shows in grey what would have no effect.
 #[derive(Clone, Copy, Default)]
 pub struct Now {
     pub selected: bool,
-    pub tabs: bool,
     pub panes: bool,
+    /// The size of the text, in percent.
+    pub size: u32,
 }
 
 impl Now {
     fn can(self, shortcut: Shortcut) -> bool {
         match shortcut {
-            Shortcut::Copy | Shortcut::FindSelected => self.selected,
-            Shortcut::NextTab { .. } => self.tabs,
-            Shortcut::NextPane { .. } | Shortcut::CoverPanes => self.panes,
+            Shortcut::Copy => self.selected,
+            Shortcut::CoverPanes => self.panes,
             _ => true,
         }
     }
 }
 
-/// Where the names of the menus are in the bar. Each has a blank cell on both sides.
-fn places(bar: Area, cell: u32) -> impl Iterator<Item = Area> {
-    MENUS.iter().scan(0, move |from, menu| {
-        let (x, width) = (*from, (menu.0.len() as u32 + 2) * cell);
-        *from += width;
-        Some(Area { x: bar.x + x.min(bar.width), width: width.min(bar.width.saturating_sub(x)), ..bar })
-    })
+fn items() -> impl Iterator<Item = Item> {
+    PARTS.into_iter().flatten().copied()
 }
 
-/// The menu whose name is at a place in the window.
-pub fn name_at(bar: Area, cell: u32, x: f64, y: f64) -> Option<usize> {
-    places(bar, cell).position(|area| area.contains(x, y))
-}
-
-/// Draw the bar with the names. `lit` is the menu that is open or under the mouse.
-pub fn draw_bar(canvas: &mut Canvas, text: &mut Text, m: &Metrics, size: f32, bar: Area, lit: Option<usize>) {
-    canvas.area = bar;
-    canvas.clear(settings::TABS);
-    for (menu, area) in places(bar, m.cell_width).enumerate() {
-        canvas.area = area;
-        if lit == Some(menu) {
-            canvas.clear(settings::SELECTION);
+/// Where each item is from the top left corner, in the sizes above, and the height of the menu.
+/// `lines` hears where the lines between the parts are.
+fn places(width: f32, mut lines: impl FnMut(f32)) -> (Vec<[f32; 4]>, f32) {
+    let third = width / SIZES as f32;
+    let mut places: Vec<_> = (0..SIZES).map(|i| [third * i as f32, MARGIN, third, SIZES_ROW]).collect();
+    let mut y = MARGIN + SIZES_ROW;
+    for part in &PARTS[1..] {
+        lines(y + BETWEEN / 2.0);
+        y += BETWEEN;
+        for _ in *part {
+            places.push([0.0, y, width, ROW]);
+            y += ROW;
         }
-        let cells = name_cells(MENUS[menu].0, usize::MAX, settings::FOREGROUND);
-        let down = (bar.height.saturating_sub(m.cell_height) / 2) as f32;
-        draw(canvas, text, m, size, (m.cell_width as f32, down), &Frame { columns: cells.len(), cells, ..Frame::default() });
     }
-    canvas.area = bar.outline()[1];
-    canvas.clear(settings::LINE);
+    (places, y + MARGIN)
 }
 
-/// An open menu.
+/// The open menu.
+#[derive(Default)]
 pub struct Menu {
-    /// Which one it is.
-    pub open: usize,
-    /// The row under the mouse, or the one you went to with the arrow keys.
+    /// The item under the mouse, or the one you went to with the arrow keys.
     chosen: Option<usize>,
-    /// Where it was last drawn, and how high a row was.
+    /// Where it was last drawn, and how big one of its units was in pixels.
     area: Area,
-    row: u32,
-}
-
-/// The rows of a menu. None is a line between two parts.
-fn rows(menu: usize) -> Vec<Option<Item>> {
-    MENUS[menu].1.iter().flat_map(|part| std::iter::once(None).chain(part.iter().copied().map(Some))).skip(1).collect()
+    unit: f32,
 }
 
 impl Menu {
-    pub fn new(open: usize) -> Self {
-        Self { open, chosen: None, area: Area::default(), row: 0 }
-    }
-
     pub fn contains(&self, x: f64, y: f64) -> bool {
         self.area.contains(x, y)
     }
 
     /// The mouse moved. The answer is whether the menu looks different now.
     pub fn point(&mut self, x: f64, y: f64) -> bool {
-        // There is half a row of room above the first.
-        let down = (y - f64::from(self.area.y)) / f64::from(self.row.max(1)) - 0.5;
-        let chosen = (self.contains(x, y) && down >= 0.0).then_some(down as usize).filter(|row| matches!(rows(self.open).get(*row), Some(Some(_))));
+        let chosen = self.contains(x, y).then(|| {
+            let (x, y) = ((x as f32 - self.area.x as f32) / self.unit, (y as f32 - self.area.y as f32) / self.unit);
+            let (places, _) = places(self.area.width as f32 / self.unit, |_| ());
+            places.iter().position(|[left, top, width, height]| (*left..left + width).contains(&x) && (*top..top + height).contains(&y))
+        });
+        let chosen = chosen.flatten();
         chosen != std::mem::replace(&mut self.chosen, chosen)
     }
 
-    /// Go to the next row that is of use, as with the arrow keys.
-    pub fn step(&mut self, down: bool, now: Now) {
-        let rows = rows(self.open);
-        let useful: Vec<usize> = (0..rows.len()).filter(|row| rows[*row].is_some_and(|item| now.can(item.2))).collect();
+    /// Go to the next item that is of use, as with the arrow keys.
+    pub fn step(&mut self, forwards: bool, now: Now) {
+        let useful: Vec<usize> = items().enumerate().filter(|(_, item)| now.can(item.2)).map(|(i, _)| i).collect();
         let next = match self.chosen {
-            Some(row) if down => useful.iter().find(|other| **other > row),
-            Some(row) => useful.iter().rfind(|other| **other < row),
+            Some(i) if forwards => useful.iter().find(|other| **other > i),
+            Some(i) => useful.iter().rfind(|other| **other < i),
+            // First comes what you most often want, not the size of the text.
+            None if forwards => useful.iter().find(|i| **i >= SIZES),
             None => None,
         };
-        self.chosen = next.or(if down { useful.first() } else { useful.last() }).copied();
+        self.chosen = next.or(if forwards { useful.first() } else { useful.last() }).copied();
     }
 
-    /// Go to the menu beside this one, and to its first row.
-    pub fn turn(&mut self, right: bool, now: Now) {
-        *self = Self::new((self.open + if right { 1 } else { MENUS.len() - 1 }) % MENUS.len());
-        self.step(true, now);
-    }
-
-    /// What the chosen row does, if that is of use now.
+    /// What the chosen item does, if that is of use now.
     pub fn action(&self, now: Now) -> Option<Shortcut> {
-        let item = (*rows(self.open).get(self.chosen?)?)?;
-        Some(item.2).filter(|does| now.can(*does))
+        items().nth(self.chosen?).map(|item| item.2).filter(|does| now.can(*does))
     }
 
-    /// Draw the menu below its name. If there is little room, the letters are smaller.
-    pub fn draw(&mut self, canvas: &mut Canvas, text: &mut Text, mut size: f32, bar: Area, now: Now) {
+    /// Draw the menu at the top of the canvas, below a button whose middle is at `middle`. If
+    /// there is little room, all of it is smaller.
+    pub fn draw(&mut self, canvas: &mut Canvas, text: &mut Text, scale: f32, middle: u32, now: Now) {
         let room = canvas.area;
-        let frame = frame(self.open, self.chosen, now);
-        let columns = frame.columns as u32;
-        let high = (frame.cells.len() / frame.columns) as u32 + 1;
-        let mut m: Metrics = text.metrics(size);
-        let x = places(bar, m.cell_width).nth(self.open).map_or(0, |area| area.x);
-        while size > 4.0 && (columns * m.cell_width > room.width || high * m.cell_height > room.height) {
-            size -= 0.5;
-            m = text.metrics(size);
-        }
-        let (width, height) = ((columns * m.cell_width).min(room.width), (high * m.cell_height).min(room.height));
-        self.row = m.cell_height;
-        self.area = Area { x: x.min(room.x + room.width - width), y: room.y, width, height };
-        draw_box(canvas, self.area);
-        let top = m.cell_height / 2;
-        draw(canvas, text, &m, size, (0.0, top as f32), &frame);
-        for (row, _) in rows(self.open).iter().enumerate().filter(|row| row.1.is_none()) {
-            let down = top + row as u32 * m.cell_height + m.cell_height / 2;
-            if down < height {
-                canvas.area = Area { y: self.area.y + down, height: 1, ..self.area };
-                canvas.clear(settings::LINE);
+        let longest = |part: fn(&Item) -> usize| items().skip(SIZES).map(|item| part(&item)).max().unwrap_or(0) as u32;
+        let (names, keys) = (longest(|item| item.0.len()), longest(|item| item.1.len()));
+        let (mut unit, mut m, mut width, mut height);
+        let mut share = 1.0;
+        loop {
+            unit = scale * share;
+            m = text.metrics(LETTERS * unit);
+            width = ((names + 3 + keys) * m.cell_width) as f32 + SIDE * 2.0 * unit;
+            height = places(1.0, |_| ()).1 * unit;
+            if share < 0.25 || width <= room.width as f32 && height <= room.height as f32 {
+                break;
             }
+            share -= 0.02;
         }
-    }
-}
+        let (wide, high) = ((width as u32).min(room.width), (height.ceil() as u32).min(room.height));
+        let edge = ((6.0 * scale) as u32).min(room.width - wide);
+        let x = middle.saturating_sub(wide / 2).min(room.x + room.width - wide - edge).max(room.x);
+        (self.area, self.unit) = (Area { x, y: room.y, width: wide, height: high }, unit);
 
-/// The rows of a menu as cells, with a blank cell on both sides.
-fn frame(menu: usize, chosen: Option<usize>, now: Now) -> Frame {
-    let rows = rows(menu);
-    let longest = |part: fn(&Item) -> usize| rows.iter().flatten().map(part).max().unwrap_or(0);
-    let names = 1 + longest(|item| item.0.len()) + 3;
-    let columns = names + longest(|item| item.1.len()) + 1;
-    let faded = mix(settings::FOREGROUND, settings::TABS, 150);
-    let mut cells: Vec<Cell> = Vec::new();
-    for (row, item) in rows.iter().enumerate() {
-        let mut line = vec![blank()];
-        if let Some((name, keys, does)) = item {
-            let on = now.can(*does);
-            line.extend(name_cells(name, columns, if on { settings::FOREGROUND } else { faded }));
-            line.resize(names, blank());
-            line.extend(name_cells(keys, columns, if on { settings::NOTE } else { faded }));
-            line.resize(columns, blank());
-            if on && chosen == Some(row) {
-                line.iter_mut().for_each(|cell| cell.selected = Some(settings::SELECTION));
+        canvas.area = self.area;
+        let (wide, high, round) = (wide as f32, high as f32, 12.0 * unit);
+        canvas.shape(settings::LINE, 255, round_box((0.0, 0.0), (wide, high), round));
+        canvas.shape(settings::MENU, 255, round_box((1.0, 1.0), (wide - 2.0, high - 2.0), round - 1.0));
+        let mut lines = Vec::new();
+        let (places, _) = places(wide / unit, |y| lines.push((y * unit).round()));
+        for y in lines {
+            canvas.fill(6.0 * unit, y, wide - 12.0 * unit, 1.0, settings::LINE);
+        }
+
+        let faded = mix(settings::FOREGROUND, settings::MENU, 150);
+        for (i, (item, place)) in items().zip(places).enumerate() {
+            let [left, top, width, height] = place.map(|part| part * unit);
+            let on = now.can(item.2);
+            let middle = (left + width / 2.0, top + height / 2.0);
+            let lit = on && self.chosen == Some(i);
+            let mut write = |canvas: &mut Canvas, words: &str, colour: u32, at: &dyn Fn(f32) -> f32| {
+                let cells = name_cells(words, usize::MAX, colour);
+                let corner = (at((cells.len() as u32 * m.cell_width) as f32).round(), (middle.1 - m.cell_height as f32 / 2.0).round());
+                draw(canvas, text, &m, LETTERS * unit, corner, &Frame { columns: cells.len(), cells, ..Frame::default() });
+            };
+            if i >= SIZES {
+                if lit {
+                    canvas.shape(settings::FOREGROUND, 30, round_box((left + 6.0 * unit, top), (width - 12.0 * unit, height), 7.0 * unit));
+                }
+                write(canvas, item.0, if on { settings::FOREGROUND } else { faded }, &|_| SIDE * unit);
+                write(canvas, item.1, mix(settings::FOREGROUND, settings::MENU, if on { 100 } else { 170 }), &|wide| width - SIDE * unit - wide);
+                continue;
+            }
+            if lit {
+                let (half, high) = (if i == 1 { 30.0 * unit } else { 16.0 * unit }, 16.0 * unit);
+                canvas.shape(settings::FOREGROUND, 30, round_box((middle.0 - half, middle.1 - high), (half * 2.0, high * 2.0), 8.0 * unit));
+            }
+            if i == 1 {
+                let colour = if now.size == 100 { faded } else { settings::FOREGROUND };
+                write(canvas, &format!("{}%", now.size), colour, &|wide| middle.0 - wide / 2.0);
+                continue;
+            }
+            // A plus or a minus.
+            let mut stroke = |x: f32, y: f32| canvas.shape(settings::FOREGROUND, 255, line((middle.0 - x * unit, middle.1 - y * unit), (middle.0 + x * unit, middle.1 + y * unit), 1.5 * unit));
+            stroke(5.0, 0.0);
+            if i == 2 {
+                stroke(0.0, 5.0);
             }
         }
-        line.resize(columns, blank());
-        cells.extend(line);
     }
-    Frame { columns, cells, ..Frame::default() }
 }
 
 #[cfg(test)]
@@ -221,67 +199,53 @@ mod tests {
     use super::*;
 
     fn name(menu: &Menu) -> &'static str {
-        rows(menu.open)[menu.chosen.unwrap()].unwrap().0
+        items().nth(menu.chosen.unwrap()).unwrap().0
     }
 
     #[test]
-    fn the_keys_in_the_menus_do_the_same() {
-        for (name, keys, does) in MENUS.iter().flat_map(|menu| menu.1).copied().flatten() {
+    fn the_keys_in_the_menu_do_the_same() {
+        for (name, keys, does) in items().filter(|item| !item.1.is_empty()) {
             assert_eq!(crate::keys::tests::does(keys), [format!("{does:?}")], "{name}");
         }
     }
 
     #[test]
-    fn the_names_in_the_bar_are_found() {
-        let bar = Area { x: 0, y: 0, width: 200, height: 30 };
-        let found = |x, y| name_at(bar, 10, x, y);
-        assert_eq!([found(0.0, 0.0), found(69.0, 29.0), found(70.0, 5.0), found(150.0, 5.0)], [Some(0), Some(0), Some(1), Some(2)]);
-        // The window ends in the fourth.
-        assert_eq!([found(199.0, 5.0), found(200.0, 5.0), found(5.0, 30.0)], [Some(3), None, None]);
-    }
-
-    #[test]
-    fn the_menus_stay_in_the_window_and_find_their_rows() {
+    fn the_menu_stays_in_the_window_and_finds_its_items() {
         let Ok(mut text) = Text::new() else { return }; // no fonts on this computer
-        for (width, height) in [(1000, 600), (300, 200), (90, 40), (1, 1)] {
-            for open in 0..MENUS.len() {
-                let bar = Area { x: 0, y: 0, width, height: 30 };
-                let room = Area { y: 30, height, ..bar };
-                let (wide, high) = (width as usize + 5, height as usize + 35);
-                let mut pixels = vec![1; wide * high];
-                let mut menu = Menu::new(open);
-                let mut canvas = Canvas { pixels: &mut pixels, window_width: wide, area: room };
-                menu.draw(&mut canvas, &mut text, 16.0, bar, Now::default());
-                assert!(pixels.iter().enumerate().all(|(i, &p)| room.contains((i % wide) as f64, (i / wide) as f64) || p == 1));
-                if width >= 300 {
-                    for (row, item) in rows(open).iter().enumerate() {
-                        menu.point(f64::from(menu.area.x + 5), f64::from(menu.area.y + menu.row * (row as u32 + 1)));
-                        assert_eq!(menu.chosen, item.map(|_| row));
-                    }
-                    menu.point(f64::from(menu.area.x + 5), f64::from(menu.area.y + 1));
-                    assert_eq!(menu.chosen, None);
+        for (width, height, scale) in [(1000, 640, 1.0), (1200, 700, 2.0), (260, 200, 1.0), (30, 9, 1.0), (1, 1, 1.0)] {
+            let room = Area { x: 0, y: 46, width, height };
+            let (wide, high) = (width as usize + 5, height as usize + 50);
+            let mut pixels = vec![1; wide * high];
+            let mut menu = Menu::default();
+            menu.draw(&mut Canvas { pixels: &mut pixels, window_width: wide, area: room }, &mut text, scale, width * 9 / 10, Now::default());
+            assert!(pixels.iter().enumerate().all(|(i, &p)| room.contains((i % wide) as f64, (i / wide) as f64) || p == 1));
+            if height == 640 {
+                assert_eq!(menu.unit, 1.0, "a new window shows it in its normal size");
+            }
+            if height >= 200 {
+                for (i, [x, y, w, h]) in places(menu.area.width as f32 / menu.unit, |_| ()).0.into_iter().enumerate() {
+                    menu.point(f64::from(menu.area.x as f32 + (x + w / 2.0) * menu.unit), f64::from(menu.area.y as f32 + (y + h / 2.0) * menu.unit));
+                    assert_eq!(menu.chosen, Some(i));
                 }
+                menu.point(f64::from(menu.area.x + 5), f64::from(menu.area.y));
+                assert_eq!(menu.chosen, None);
             }
         }
     }
 
     #[test]
     fn the_arrow_keys_pass_what_is_of_no_use() {
-        let (mut menu, now) = (Menu::new(1), Now::default());
+        let (mut menu, now) = (Menu::default(), Now::default());
         let mut steps = Vec::new();
-        for down in [true, true, false, false, true] {
-            menu.step(down, now);
+        for forwards in [true, false, false, false, false, true] {
+            menu.step(forwards, now);
             steps.push(name(&menu));
         }
-        assert_eq!(steps, ["Paste", "Select all", "Paste", "Find previous", "Paste"]);
-        menu.turn(false, now);
-        assert_eq!(name(&menu), "New window");
-        menu.turn(false, now);
-        assert_eq!(name(&menu), "Shortcuts");
-        // Nothing in this menu is of use now.
-        menu.turn(false, now);
-        assert!(menu.chosen.is_none() && menu.action(now).is_none());
-        menu.chosen = Some(0);
-        assert!(menu.action(now).is_none() && menu.action(Now { tabs: true, ..now }).is_some());
+        assert_eq!(steps, ["New Tab", "+", "100%", "-", "About mterm", "-"]);
+        menu.chosen = Some(6);
+        menu.step(true, now);
+        assert_eq!(name(&menu), "Paste");
+        menu.chosen = Some(8);
+        assert!(menu.action(now).is_none() && menu.action(Now { selected: true, ..now }).is_some());
     }
 }

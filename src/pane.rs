@@ -117,6 +117,14 @@ impl Pane {
         Some(if home { "~".to_owned() } else { last.to_string_lossy().into_owned() })
     }
 
+    /// The folder it is in, from your home on.
+    pub fn path(&self) -> Option<String> {
+        let folder = shell::folder(self.shell_id)?;
+        let inside = std::env::home_dir().and_then(|home| folder.strip_prefix(home).ok().map(|inside| std::path::Path::new("~").join(inside)));
+        // Without the "/" that joining nothing leaves at the end.
+        Some(inside.unwrap_or(folder).to_string_lossy().trim_end_matches('/').to_owned()).map(|path| if path.is_empty() { "/".to_owned() } else { path })
+    }
+
     /// Forget what programs said that have ended since. The answer is whether there were any.
     pub fn forget_programs(&self) -> bool {
         let mut status = self.status.lock();

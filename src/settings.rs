@@ -15,7 +15,9 @@ pub const MAX_STRETCH: f32 = 1.15;
 
 pub const SCROLLBACK: usize = 5000;
 pub const PADDING: u32 = 8;
-pub const WINDOW: (f64, f64) = (1000.0, 670.0);
+pub const WINDOW: (f64, f64) = (1000.0, 686.0);
+/// It cannot be made smaller than this.
+pub const SMALLEST: (f64, f64) = (240.0, 140.0);
 
 pub const BACKGROUND: u32 = 0x282c34;
 pub const FOREGROUND: u32 = 0xffffff;
@@ -26,9 +28,11 @@ pub const SELECTION: u32 = 0x4b5263;
 pub const FOUND: u32 = 0xffb000;
 pub const FOUND_HERE: u32 = 130;
 pub const FOUND_ELSEWHERE: u32 = 60;
-/// Behind the names of the tabs you do not see.
+/// Behind the title, and the names of the tabs you do not see.
 pub const TABS: u32 = 0x1d2026;
-/// Between panes, and between tabs.
+/// Behind the menu.
+pub const MENU: u32 = 0x23272e;
+/// Around the window and the menu, between panes, and between tabs.
 pub const LINE: u32 = 0x4b5263;
 /// In the tabs, for what programs say about their work.
 pub const WORKING: u32 = 0xde935f;

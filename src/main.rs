@@ -5,6 +5,7 @@ mod burmese;
 mod clipboard;
 mod find;
 mod front;
+mod header;
 mod keys;
 mod links;
 mod menu;
@@ -37,10 +38,11 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::platform::x11::ActiveEventLoopExtX11;
-use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use crate::clipboard::Clipboard;
 use crate::find::{Search, Way};
+use crate::header::Button;
 use crate::keys::{Action, Press, Shortcut};
 use crate::links::Link;
 use crate::menu::{Menu, Now};
@@ -84,8 +86,9 @@ struct Open {
     surface: softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>,
     /// The window in pixels.
     size: PhysicalSize<u32>,
-    /// Whether the window fills the screen.
+    /// Whether the window fills the screen, without and with its title bar.
     full: bool,
+    maximized: bool,
     metrics: Metrics,
     text_size: f32,
     tabs: Tabs,
@@ -102,6 +105,12 @@ enum Grip {
     Done,
     /// A line between panes, by its number.
     Line(usize),
+    /// A button in the title bar. It works when you let go.
+    Button(Button),
+    /// The title bar, and where. It moves the window.
+    Title(PhysicalPosition<f64>),
+    /// The desktop moves the window or changes its size. We may not hear when you let go.
+    Desktop,
 }
 
 struct App {
@@ -151,6 +160,8 @@ struct App {
     /// Whether the shortcuts are shown.
     help: bool,
     menu: Option<Menu>,
+    /// When you last clicked on the title.
+    title_click: Option<Instant>,
     /// A short message for the user, and when to take it away.
     note: Option<(String, Instant)>,
     /// When the user was last warned that closing these panes would stop a program.
@@ -197,6 +208,7 @@ fn main() {
         search: Search::new(),
         help: false,
         menu: None,
+        title_click: None,
         note: None,
         warned: None,
         notice: Notice::new(events.create_proxy()),
@@ -224,11 +236,36 @@ impl Open {
         self.text_size * self.window.scale_factor() as f32
     }
 
-    /// Where the menu bar goes. A very low window and a full screen have none.
+    fn scale(&self) -> f32 {
+        self.window.scale_factor() as f32
+    }
+
+    /// Where the title bar goes. A full screen has none.
     fn bar(&self) -> Area {
         let PhysicalSize { width, height } = self.size;
-        let bar = self.metrics.cell_height + self.padding() as u32 / 2;
-        Area { x: 0, y: 0, width, height: if self.full || height < bar * 4 { 0 } else { bar } }
+        Area { x: 0, y: 0, width, height: if self.full { 0 } else { (header::HEIGHT * self.scale()) as u32 }.min(height) }
+    }
+
+    /// The edge of the window at a point, to change its size with.
+    fn edge_at(&self, x: f64, y: f64) -> Option<ResizeDirection> {
+        if self.full || self.maximized {
+            return None;
+        }
+        let (near, corner) = (4.0 * f64::from(self.scale()), 14.0 * f64::from(self.scale()));
+        let (right, bottom) = (f64::from(self.size.width) - x, f64::from(self.size.height) - y);
+        if x.min(y).min(right).min(bottom) >= near {
+            return None;
+        }
+        Some(match (y < corner, bottom <= corner, x < corner, right <= corner) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (true, _, _, true) => ResizeDirection::NorthEast,
+            (_, true, true, _) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, ..) => ResizeDirection::North,
+            (_, true, ..) => ResizeDirection::South,
+            (_, _, true, _) => ResizeDirection::West,
+            _ => ResizeDirection::East,
+        })
     }
 
     /// Where the names of the tabs go, and the room below them for panes. One tab needs no name.
@@ -240,10 +277,10 @@ impl Open {
         (Area { y: bar.height, height: names, ..bar }, Area { y: bar.height + names, height: height - names, ..bar })
     }
 
-    /// What the menus can work with.
+    /// What the menu can work with.
     fn now(&self) -> Now {
         let selected = self.active().engine.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
-        Now { selected, tabs: self.tabs.count() > 1, panes: self.tabs.panes_in(self.tabs.shown()).len() > 1 }
+        Now { selected, size: (self.text_size / settings::FONT_SIZE * 100.0).round() as u32, panes: self.tabs.panes_in(self.tabs.shown()).len() > 1 }
     }
 
     fn room(&self) -> Area {
@@ -263,6 +300,7 @@ impl Open {
     fn fit(&mut self, new_metrics: bool) {
         self.size = self.window.inner_size();
         self.full = self.window.fullscreen().is_some();
+        self.maximized = self.window.is_maximized();
         for (id, area) in self.tabs.all_places(self.room()) {
             let size = self.grid(area);
             if let Some(pane) = self.panes.get_mut(&id).filter(|pane| new_metrics || pane.size != size) {
@@ -363,7 +401,7 @@ impl App {
     fn arrange(&mut self) {
         let Some(open) = &mut self.open else { return };
         open.fit(false);
-        self.menu.take_if(|_| open.bar().height == 0);
+        self.menu.take_if(|_| open.full);
         // The search belongs to one pane.
         self.search.pane.take_if(|pane| *pane != open.tabs.active());
         let now = self.focused.then_some(open.tabs.active());
@@ -669,6 +707,7 @@ impl App {
             Shortcut::FindNext { .. } if self.search.text.is_empty() => self.search.open(open.tabs.active()),
             Shortcut::FindNext { up } => self.go(if up { Way::Up } else { Way::Down }),
             Shortcut::Help => self.help = !help,
+            Shortcut::About => self.show_note(concat!("mterm ", env!("CARGO_PKG_VERSION"), " · github.com/Wathon/mterm").to_owned(), Duration::from_secs(6)),
         }
         self.arrange();
     }
@@ -729,18 +768,24 @@ impl App {
         }
     }
 
-    /// The menu whose name is under the mouse.
-    fn name_under_mouse(&self) -> Option<usize> {
+    /// The button of the title bar under the mouse.
+    fn button_under_mouse(&self) -> Option<Button> {
         let open = self.open.as_ref().filter(|_| self.mouse_inside)?;
-        menu::name_at(open.bar(), open.metrics.cell_width, self.mouse.x, self.mouse.y)
+        header::button_at(open.bar(), open.scale(), self.mouse.x, self.mouse.y)
     }
 
-    /// A key while a menu is open. One that the menu does not know closes it, and no more.
+    /// The edge of the window under the mouse, if you are not busy with something else.
+    fn edge_under_mouse(&self) -> Option<ResizeDirection> {
+        let free = self.grip.is_none() && self.held.is_none() && !self.selecting && self.menu.is_none() && self.mouse_inside;
+        self.open.as_ref().filter(|_| free)?.edge_at(self.mouse.x, self.mouse.y)
+    }
+
+    /// A key while the menu is open. One that the menu does not know closes it, and no more.
     fn menu_key(&mut self, key: &Key, physical: PhysicalKey, events: &ActiveEventLoop) {
         let (Some(menu), Some(open)) = (&mut self.menu, &self.open) else { return };
         match key {
-            Key::Named(key @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => menu.step(*key == NamedKey::ArrowDown, open.now()),
-            Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) => menu.turn(*key == NamedKey::ArrowRight, open.now()),
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => menu.step(true, open.now()),
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => menu.step(false, open.now()),
             Key::Named(NamedKey::Enter) => {
                 self.own_key = Some(physical);
                 return self.choose(events);
@@ -752,30 +797,70 @@ impl App {
         self.dirty = true;
     }
 
-    /// Do what the chosen row of the menu says, if it is of use now.
+    /// Do what the chosen item of the menu says, if it is of use now.
     fn choose(&mut self, events: &ActiveEventLoop) {
         let (Some(menu), Some(open)) = (&self.menu, &self.open) else { return };
         if let Some(action) = menu.action(open.now()) {
+            // The menu stays for the size of the text, so that you can go on.
+            let stays = matches!(action, Shortcut::BiggerText | Shortcut::SmallerText | Shortcut::NormalText);
+            let menu = self.menu.take().filter(|_| stays);
             self.run(action, events);
+            self.menu = menu;
         }
     }
 
-    /// Press a button on the menu bar, or while a menu is open. The answer is whether that was
-    /// all it was for.
-    fn press_menu(&mut self, button: MouseButton) -> bool {
+    /// Press a button on the title bar or an edge of the window, or while the menu is open. The
+    /// answer is whether that was all it was for.
+    fn press_frame(&mut self, button: MouseButton) -> bool {
+        // The desktop may have kept the end of the last press.
+        self.grip.take_if(|grip| matches!(grip, Grip::Desktop));
+        let (x, y, left) = (self.mouse.x, self.mouse.y, button == MouseButton::Left);
+        let (edge, on) = (self.edge_under_mouse().filter(|_| left), self.button_under_mouse());
         let Some(open) = &self.open else { return false };
-        let (x, y) = (self.mouse.x, self.mouse.y);
-        if self.menu.is_none() && !open.bar().contains(x, y) {
+        if let Some(menu) = &self.menu {
+            // In the menu, letting go of the button is what counts.
+            if !menu.contains(x, y) {
+                self.menu = None;
+            }
+            self.grip = Some(Grip::Done);
+        } else if let Some(edge) = edge {
+            _ = open.window.drag_resize_window(edge);
+            self.grip = Some(Grip::Desktop);
+        } else if !open.bar().contains(x, y) {
             return false;
+        } else {
+            self.grip = Some(Grip::Done);
+            match on {
+                Some(Button::Menu) if left => self.menu = Some(Menu::default()),
+                Some(on) if left => self.grip = Some(Grip::Button(on)),
+                Some(_) => {}
+                None if button == MouseButton::Right => {
+                    open.window.show_window_menu(self.mouse);
+                    self.grip = Some(Grip::Desktop);
+                }
+                None if left && self.title_click.take().is_some_and(|last| last.elapsed() < Duration::from_millis(400)) => open.window.set_maximized(!open.maximized),
+                None if left => {
+                    self.title_click = Some(Instant::now());
+                    self.grip = Some(Grip::Title(self.mouse));
+                }
+                None => {}
+            }
+            self.help = false;
         }
-        let name = self.name_under_mouse().filter(|name| button == MouseButton::Left && self.menu.as_ref().is_none_or(|menu| menu.open != *name));
-        // In the menu, letting go of the button is what counts.
-        if !self.menu.as_ref().is_some_and(|menu| menu.contains(x, y)) {
-            self.menu = name.map(Menu::new);
-        }
-        self.help = false;
         self.dirty = true;
         true
+    }
+
+    /// You let go of a button in the title bar.
+    fn use_button(&mut self, button: Button, events: &ActiveEventLoop) {
+        let Some(open) = &self.open else { return };
+        match button {
+            Button::NewTab => self.run(Shortcut::NewTab, events),
+            Button::Menu => {}
+            Button::Minimize => open.window.set_minimized(true),
+            Button::Maximize => open.window.set_maximized(!open.maximized),
+            Button::Close => self.close_window(events),
+        }
     }
 
     /// Holding Shift, or Alt as in iTerm2, keeps the mouse for mterm while a program uses it.
@@ -802,7 +887,7 @@ impl App {
         let open = self.open.as_ref()?;
         let (x, y) = (self.mouse.x, self.mouse.y);
         let ready = self.focused && self.mouse_inside && self.mods.control_key() && self.grip.is_none() && self.held.is_none() && !self.selecting;
-        let covered = self.help || self.menu.is_some() || self.search.pane.is_some() && self.search.area.contains(x, y) || open.tabs.line_at(x, y, open.room()).is_some();
+        let covered = self.help || self.menu.is_some() || open.edge_at(x, y).is_some() || self.search.pane.is_some() && self.search.area.contains(x, y) || open.tabs.line_at(x, y, open.room()).is_some();
         if !ready || covered {
             return None;
         }
@@ -815,10 +900,12 @@ impl App {
         let link = self.link_under_mouse();
         self.dirty |= link != self.link;
         self.link = link;
+        let edge = self.edge_under_mouse();
         let Some(open) = &self.open else { return };
         let pointer = match open.tabs.line_at(self.mouse.x, self.mouse.y, open.room()) {
             _ if self.link.is_some() => CursorIcon::Pointer,
             _ if self.menu.is_some() => CursorIcon::Default,
+            _ if edge.is_some() => edge.map_or(CursorIcon::Default, CursorIcon::from),
             Some((_, true)) => CursorIcon::ColResize,
             Some((_, false)) => CursorIcon::RowResize,
             None => CursorIcon::Default,
@@ -882,8 +969,7 @@ impl App {
     /// Use a button on what is not text: the tabs, and the lines between panes. Pressing it in
     /// a pane gives that pane the keyboard, and the pane then uses the button as well.
     fn take_hold(&mut self, button: MouseButton, events: &ActiveEventLoop) {
-        if self.press_menu(button) {
-            self.grip = Some(Grip::Done);
+        if self.press_frame(button) {
             return;
         }
         let under = self.under_mouse();
@@ -931,7 +1017,16 @@ impl App {
         if pressed && self.held.is_none() && !self.selecting {
             self.take_hold(button, events);
         }
-        // You can also press on the bar, go to a row and let go there.
+        if let (Some(Grip::Button(on)), false, MouseButton::Left) = (&self.grip, pressed, button) {
+            let on = *on;
+            self.grip = None;
+            if self.button_under_mouse() == Some(on) {
+                self.use_button(on, events);
+            }
+            self.look_under_mouse();
+            return;
+        }
+        // You can also press on the button for the menu, go to an item and let go there.
         if let (Some(menu), false, MouseButton::Left) = (&mut self.menu, pressed, button) {
             if menu.contains(self.mouse.x, self.mouse.y) {
                 menu.point(self.mouse.x, self.mouse.y);
@@ -976,15 +1071,18 @@ impl App {
     }
 
     fn mouse_moved(&mut self, to: PhysicalPosition<f64>) {
-        let (before, name_before) = (self.under_mouse(), self.name_under_mouse());
+        let (before, button_before) = (self.under_mouse(), self.button_under_mouse());
         (self.mouse, self.mouse_inside) = (to, true);
         self.look_under_mouse();
-        let name = self.name_under_mouse();
-        self.dirty |= name != name_before;
+        self.dirty |= self.button_under_mouse() != button_before;
         if let Some(menu) = &mut self.menu {
-            match name.filter(|name| *name != menu.open) {
-                Some(name) => *menu = Menu::new(name),
-                None => self.dirty |= menu.point(to.x, to.y),
+            self.dirty |= menu.point(to.x, to.y);
+            return;
+        }
+        if let (Some(Grip::Title(from)), Some(open)) = (&self.grip, &self.open) {
+            if (to.x - from.x).hypot(to.y - from.y) > 4.0 * f64::from(open.scale()) {
+                _ = open.window.drag_window();
+                (self.grip, self.title_click) = (Some(Grip::Desktop), None);
             }
             return;
         }
@@ -1042,7 +1140,7 @@ impl App {
     fn draw(&mut self) {
         // What is under the mouse may have changed without the mouse.
         self.look_under_mouse();
-        let lit = self.menu.as_ref().map(|menu| menu.open).or_else(|| self.name_under_mouse());
+        let lit = if self.menu.is_some() { Some(Button::Menu) } else { self.button_under_mouse() };
         let Some(open) = &mut self.open else { return };
         self.dirty = false;
         self.drawn = Instant::now();
@@ -1080,7 +1178,8 @@ impl App {
             }
         }
 
-        let (bar, now) = (open.bar(), open.now());
+        let (bar, now, scale) = (open.bar(), open.now(), open.scale());
+        let folder = open.active().path().map(|path| visible(&path)).unwrap_or_default();
         if open.surface.resize(w, h).is_err() {
             return;
         }
@@ -1119,11 +1218,19 @@ impl App {
             screen::draw_help(&mut canvas, &mut self.text, size);
         }
         if bar.height > 0 {
-            menu::draw_bar(&mut canvas, &mut self.text, &open.metrics, size, bar, lit);
+            let look = header::Look { title: &open.title, folder: &folder, lit, focused: self.focused, maximized: open.maximized };
+            header::draw_bar(&mut canvas, &mut self.text, bar, scale, &look);
+        }
+        if !open.full && !open.maximized {
+            for edge in (Area { height: open.size.height, ..bar }).outline() {
+                canvas.area = edge;
+                canvas.clear(settings::LINE);
+            }
         }
         if let Some(menu) = &mut self.menu {
             canvas.area = Area { y: bar.height, height: open.size.height - bar.height, ..bar };
-            menu.draw(&mut canvas, &mut self.text, size, bar, now);
+            let button = header::places(bar, scale).into_iter().find(|place| place.0 == Button::Menu).map_or(bar, |place| place.1);
+            menu.draw(&mut canvas, &mut self.text, scale, button.x + button.width / 2, now);
         }
         open.window.pre_present_notify();
         let _ = buffer.present();
@@ -1134,7 +1241,10 @@ impl App {
             .with_title("mterm")
             // The desktop uses this name to find mterm.desktop, and with it the icon.
             .with_name("mterm", "mterm")
-            .with_inner_size(LogicalSize::new(settings::WINDOW.0, settings::WINDOW.1));
+            .with_inner_size(LogicalSize::new(settings::WINDOW.0, settings::WINDOW.1))
+            .with_min_inner_size(LogicalSize::new(settings::SMALLEST.0, settings::SMALLEST.1))
+            // mterm has its own title bar.
+            .with_decorations(false);
         self.clipboard = Clipboard::new(events);
         let window = Rc::new(events.create_window(look).map_err(|e| e.to_string())?);
         self.clipboard.wait();
@@ -1143,7 +1253,7 @@ impl App {
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
         let metrics = self.text.metrics(settings::FONT_SIZE * window.scale_factor() as f32);
         let (size, text_size) = (window.inner_size(), settings::FONT_SIZE);
-        let mut open = Open { window, title: "mterm".into(), surface, size, full: false, metrics, text_size, tabs: Tabs::new(0), panes: BTreeMap::new(), opened: 1 };
+        let mut open = Open { window, title: "mterm".into(), surface, size, full: false, maximized: false, metrics, text_size, tabs: Tabs::new(0), panes: BTreeMap::new(), opened: 1 };
         let listener = Listener { pane: 0, to: self.proxy.clone() };
         let pane = Pane::start(listener, open.grid(open.room()), &open.metrics, None).map_err(|e| format!("Could not start your shell: {e}"))?;
         open.panes.insert(0, pane);
@@ -1267,8 +1377,10 @@ impl ApplicationHandler<Signal> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
+            // The desktop is done with moving the window.
+            WindowEvent::CursorEntered { .. } => _ = self.grip.take_if(|grip| matches!(grip, Grip::Desktop)),
             WindowEvent::CursorLeft { .. } => {
-                self.dirty |= self.name_under_mouse().is_some();
+                self.dirty |= self.button_under_mouse().is_some();
                 self.mouse_inside = false;
                 self.look_under_mouse();
             }

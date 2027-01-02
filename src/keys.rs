@@ -60,6 +60,8 @@ pub enum Shortcut {
     FindNext { up: bool },
     /// Show the shortcuts, or hide them again.
     Help,
+    /// Say which version this is. Only the menu has it.
+    About,
 }
 
 /// The shortcuts, for the help in mterm. README.md says more about them.

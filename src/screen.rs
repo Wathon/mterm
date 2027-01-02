@@ -77,12 +77,25 @@ impl Canvas<'_> {
         (0..self.area.height as usize).for_each(|y| self.row(y).fill(colour));
     }
 
-    fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, colour: u32) {
+    pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, colour: u32) {
         let clamp = |v: f32, max: u32| (v.round().max(0.0) as usize).min(max as usize);
         let (x0, x1) = (clamp(x, self.area.width), clamp(x + w, self.area.width));
         for row in clamp(y, self.area.height)..clamp(y + h, self.area.height) {
             if x0 < x1 {
                 self.row(row)[x0..x1].fill(colour);
+            }
+        }
+    }
+
+    /// Fill a shape with smooth edges. `away` says how far a point is outside of it, and below
+    /// zero inside. `strength` goes from 0 to 255.
+    pub fn shape(&mut self, colour: u32, strength: u32, away: impl Fn(f32, f32) -> f32) {
+        for y in 0..self.area.height as usize {
+            for (x, pixel) in self.row(y).iter_mut().enumerate() {
+                let cover = (0.5 - away(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    *pixel = mix(*pixel, colour, (cover * strength as f32) as u32);
+                }
             }
         }
     }
@@ -111,6 +124,27 @@ impl Canvas<'_> {
                 }
             }
         }
+    }
+}
+
+/// A box with round corners, for `Canvas::shape`.
+pub fn round_box(corner: (f32, f32), size: (f32, f32), round: f32) -> impl Fn(f32, f32) -> f32 {
+    let half = (size.0 / 2.0, size.1 / 2.0);
+    let round = round.min(half.0).min(half.1).max(0.0);
+    move |x, y| {
+        let across = (x - corner.0 - half.0).abs() - half.0 + round;
+        let down = (y - corner.1 - half.1).abs() - half.1 + round;
+        across.max(0.0).hypot(down.max(0.0)) + across.max(down).min(0.0) - round
+    }
+}
+
+/// A line with round ends, for `Canvas::shape`.
+pub fn line(from: (f32, f32), to: (f32, f32), thick: f32) -> impl Fn(f32, f32) -> f32 {
+    let along = (to.0 - from.0, to.1 - from.1);
+    let length = (along.0 * along.0 + along.1 * along.1).max(f32::MIN_POSITIVE);
+    move |x, y| {
+        let at = (((x - from.0) * along.0 + (y - from.1) * along.1) / length).clamp(0.0, 1.0);
+        (x - from.0 - along.0 * at).hypot(y - from.1 - along.1 * at) - thick / 2.0
     }
 }
 

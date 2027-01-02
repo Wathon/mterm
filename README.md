@@ -72,9 +72,11 @@ rm ~/.local/share/icons/hicolor/scalable/apps/mterm.svg
 These are iTerm2's shortcuts, with the Win key in place of ⌘. The keys under "Or"
 do the same. To see the shortcuts inside mterm, press Win+/ or Ctrl+Shift+/.
 
-The same actions are in the menu bar at the top of the window, in iTerm2's menus: Shell, Edit,
-View, Window and Help. When a menu is open, the arrow keys and Enter work too, and Esc closes
-it. In full screen the menu bar is hidden. Press Win+Enter to go back.
+The button with three lines in the title bar opens a menu with the most useful actions. When
+it is open, the arrow keys and Enter work too, and Esc closes it. The + on the left opens a
+new tab. In full screen the title bar is hidden. Press Win+Enter to go back.
+
+![The menu, with the size of the text, tabs, panes, copy, paste, find and more](pictures/menu.png)
 
 ### Tabs and panes
 
@@ -210,7 +212,8 @@ This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs
 | `src/find.rs` | Finds text in a pane and its history |
 | `src/links.rs` | Finds web addresses in a pane, and opens them in your browser |
 | `src/front.rs` | Lets the browser come to the front on Wayland |
-| `src/menu.rs` | The menu bar at the top of the window |
+| `src/header.rs` | The title bar and its buttons |
+| `src/menu.rs` | The menu in the title bar |
 | `src/keys.rs` | The shortcuts and their help. Turns other keys into bytes, and cleans pasted text |
 | `src/clipboard.rs` | Copy and paste on Wayland and X11 |
 | `src/shell.rs` | Starts the shell, and listens to what programs in it print |
@@ -279,5 +282,5 @@ that is no longer maintained.
 - Programs that count Burmese differently from Linux will put the cursor in the
   wrong place.
 
-`cargo test` checks the fitting, keyboard, paste, search, link, menu, tab, pane, status
-and notification rules.
+`cargo test` checks the fitting, keyboard, paste, search, link, title bar, menu, tab, pane,
+status and notification rules.
