@@ -3,6 +3,13 @@
 A small, native terminal that draws Burmese properly and still keeps columns
 lined up. It runs your normal shell. No browser inside.
 
+![Burmese file names, a table with Burmese city names in straight columns, and Burmese sentences](pictures/burmese.png)
+
+It has tabs and panes, with the shortcuts of iTerm2. The tabs show what coding agents and
+scripts are doing:
+
+![A window with three panes and four tabs. The tabs say working, waiting and done](pictures/panes.png)
+
 ## Install
 
 The packages are for 64-bit Intel and AMD computers. mterm is then in your app menu.
@@ -184,6 +191,7 @@ This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs
 | `src/main.rs` | The window, mouse and events |
 | `install.sh` | Installs mterm and adds it to the app menu |
 | `mterm.desktop`, `mterm.svg` | The entry in the app menu, and its icon |
+| `pictures/` | The pictures in this file |
 | `package.sh` | Builds the .deb and .rpm packages. `Cargo.toml` says what is in them |
 | `.github/workflows/release.yml` | Builds the packages on GitHub, and publishes them for each version |
 | `apt-list.sh` | Makes the signed package list for apt |
