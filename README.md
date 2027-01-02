@@ -1,5 +1,7 @@
 # mterm
 
+[မြန်မာဘာသာ](README.my.md)
+
 A small, native terminal that draws Burmese properly and still keeps columns
 lined up. It runs your normal shell. No browser inside.
 
@@ -191,7 +193,8 @@ This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs
 | `src/main.rs` | The window, mouse and events |
 | `install.sh` | Installs mterm and adds it to the app menu |
 | `mterm.desktop`, `mterm.svg` | The entry in the app menu, and its icon |
-| `pictures/` | The pictures in this file |
+| `README.my.md` | A shorter version of this file in Burmese |
+| `pictures/` | The pictures in both of them |
 | `package.sh` | Builds the .deb and .rpm packages. `Cargo.toml` says what is in them |
 | `.github/workflows/release.yml` | Builds the packages on GitHub, and publishes them for each version |
 | `apt-list.sh` | Makes the signed package list for apt |
