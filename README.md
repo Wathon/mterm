@@ -24,14 +24,20 @@ sudo apt update
 sudo apt install mterm
 ```
 
+**Fedora:**
+
+```bash
+sudo curl -o /etc/yum.repos.d/mterm.repo https://wathon.github.io/mterm/dnf/mterm.repo
+sudo dnf install mterm
+```
+
+The first time, dnf asks whether to accept the key of this list. Its number is `0xBE744DED`.
+
 New versions then come with your other updates.
 
-**Fedora:** download the `.rpm` from the [Releases page](https://github.com/Wathon/mterm/releases)
-and run `sudo dnf install ./mterm-*.x86_64.rpm` in that folder. To update, do the same with
-the newer file.
-
 To remove mterm, run `sudo apt remove mterm` and `sudo rm /etc/apt/sources.list.d/mterm.sources`,
-or `sudo dnf remove mterm`. If you ran the script for GNOME's keys, undo that first (see below).
+or `sudo dnf remove mterm` and `sudo rm /etc/yum.repos.d/mterm.repo`. If you ran the script
+for GNOME's keys, undo that first (see below).
 
 Zsh needs `setopt COMBINING_CHARS` in `~/.zshrc`.
 
@@ -197,8 +203,8 @@ This is the open [Program Status Protocol](https://www.superlogical.com/rex/docs
 | `pictures/` | The pictures in both of them |
 | `package.sh` | Builds the .deb and .rpm packages. `Cargo.toml` says what is in them |
 | `.github/workflows/release.yml` | Builds the packages on GitHub, and publishes them for each version |
-| `apt-list.sh` | Makes the signed package list for apt |
-| `.github/workflows/apt.yml` | Puts that list on GitHub Pages after each release |
+| `apt-list.sh`, `dnf-list.sh` | Make the signed package lists for apt and dnf |
+| `.github/workflows/lists.yml` | Puts those lists on GitHub Pages after each release |
 | `snap/` | Builds the snap package, which is not in the Snap Store yet |
 | `gnome-keys.sh` | Gives mterm the Win keys that GNOME uses |
 

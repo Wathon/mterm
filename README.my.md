@@ -29,8 +29,12 @@ sudo apt install mterm
 
 **Fedora**
 
-[Releases](https://github.com/Wathon/mterm/releases) မှ `.rpm` ဖိုင်ကို download လုပ်ပြီး ထို folder ထဲတွင်
-`sudo dnf install ./mterm-*.x86_64.rpm` ကို run ပါ။
+```bash
+sudo curl -o /etc/yum.repos.d/mterm.repo https://wathon.github.io/mterm/dnf/mterm.repo
+sudo dnf install mterm
+```
+
+ပထမအကြိမ်တွင် dnf က key ကို လက်ခံမလား မေးပါမည်။ Key နံပါတ်မှာ `0xBE744DED` ဖြစ်ပါသည်။
 
 **Zsh သုံးသူများ**
 

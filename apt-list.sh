@@ -1,6 +1,6 @@
 #!/bin/sh
 # Makes the signed package list for apt: ./apt-list.sh <folder with .deb files> <new folder>
-# .github/workflows/apt.yml runs this and puts the new folder on GitHub Pages.
+# .github/workflows/lists.yml runs this and puts the new folder on GitHub Pages.
 #
 # It needs the private key in APT_SIGNING_KEY. Whoever has that key can publish updates that
 # every computer with this list accepts, so it must never be in this repository.

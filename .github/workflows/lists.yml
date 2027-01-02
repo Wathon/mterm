@@ -1,6 +1,6 @@
-# Puts the newest release on GitHub Pages as a signed package list for apt. It needs the
-# secret APT_SIGNING_KEY. apt-list.sh says more.
-name: apt list
+# Puts the newest release on GitHub Pages as signed package lists for apt and dnf. It needs the
+# secret APT_SIGNING_KEY. apt-list.sh and dnf-list.sh say more.
+name: Package lists
 
 on:
   workflow_run: # after a release
@@ -8,13 +8,13 @@ on:
     types: [completed]
   push:
     branches: [main]
-    paths: [apt-list.sh, .github/workflows/apt.yml]
+    paths: [apt-list.sh, dnf-list.sh, .github/workflows/lists.yml]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency: apt-list
+concurrency: package-lists
 
 jobs:
   publish:
@@ -31,12 +31,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y apt-utils
+      - run: sudo apt-get update && sudo apt-get install -y apt-utils createrepo-c rpm
       - name: Download the newest release
-        run: gh release download --pattern '*.deb' --dir packages
+        run: gh release download --pattern '*.deb' --pattern '*.rpm' --dir packages
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: ./apt-list.sh packages site
+      - run: ./apt-list.sh packages site && ./dnf-list.sh packages site/dnf
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
