@@ -303,7 +303,7 @@ fn label_cells(label: &Label, room: usize, colour: u32) -> Vec<Cell> {
 }
 
 /// Put a name into cells, as the terminal engine does with text. A long one ends in "…".
-fn name_cells(name: &str, room: usize, colour: u32) -> Vec<Cell> {
+pub fn name_cells(name: &str, room: usize, colour: u32) -> Vec<Cell> {
     let cell = |letter, wide| Cell { letter, wide, look: Look { colour, ..Look::default() }, background: settings::BACKGROUND, ..Cell::default() };
     let mut cells: Vec<Cell> = Vec::new();
     for letter in name.chars().filter(|c| !c.is_control()) {
@@ -321,7 +321,7 @@ fn name_cells(name: &str, room: usize, colour: u32) -> Vec<Cell> {
     cells
 }
 
-fn blank() -> Cell {
+pub fn blank() -> Cell {
     Cell { letter: ' ', background: settings::BACKGROUND, ..Cell::default() }
 }
 

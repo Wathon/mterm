@@ -391,7 +391,7 @@ pub fn clean_paste(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const NONE: ModifiersState = ModifiersState::empty();
@@ -612,7 +612,7 @@ mod tests {
     }
 
     /// The names of what mterm does for a key in the help, such as `Win+Shift+D`.
-    fn does(keys: &str) -> Vec<String> {
+    pub fn does(keys: &str) -> Vec<String> {
         let (mut mods, mut key) = (NONE, keys);
         for (name, one) in [("Win+", WIN), ("Ctrl+", ModifiersState::CONTROL), ("Shift+", ModifiersState::SHIFT), ("Alt+", ModifiersState::ALT)] {
             if let Some(rest) = key.strip_prefix(name) {

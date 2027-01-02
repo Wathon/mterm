@@ -15,7 +15,7 @@ pub const MAX_STRETCH: f32 = 1.15;
 
 pub const SCROLLBACK: usize = 5000;
 pub const PADDING: u32 = 8;
-pub const WINDOW: (f64, f64) = (1000.0, 640.0);
+pub const WINDOW: (f64, f64) = (1000.0, 670.0);
 
 pub const BACKGROUND: u32 = 0x282c34;
 pub const FOREGROUND: u32 = 0xffffff;

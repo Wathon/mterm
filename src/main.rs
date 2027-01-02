@@ -7,6 +7,7 @@ mod find;
 mod front;
 mod keys;
 mod links;
+mod menu;
 mod notify;
 mod pane;
 mod screen;
@@ -42,6 +43,7 @@ use crate::clipboard::Clipboard;
 use crate::find::{Search, Way};
 use crate::keys::{Action, Press, Shortcut};
 use crate::links::Link;
+use crate::menu::{Menu, Now};
 use crate::notify::{Notice, Reply};
 use crate::pane::Pane;
 use crate::screen::{Canvas, Frame, Label};
@@ -82,6 +84,8 @@ struct Open {
     surface: softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>,
     /// The window in pixels.
     size: PhysicalSize<u32>,
+    /// Whether the window fills the screen.
+    full: bool,
     metrics: Metrics,
     text_size: f32,
     tabs: Tabs,
@@ -146,6 +150,7 @@ struct App {
     search: Search,
     /// Whether the shortcuts are shown.
     help: bool,
+    menu: Option<Menu>,
     /// A short message for the user, and when to take it away.
     note: Option<(String, Instant)>,
     /// When the user was last warned that closing these panes would stop a program.
@@ -191,6 +196,7 @@ fn main() {
         told: None,
         search: Search::new(),
         help: false,
+        menu: None,
         note: None,
         warned: None,
         notice: Notice::new(events.create_proxy()),
@@ -218,12 +224,26 @@ impl Open {
         self.text_size * self.window.scale_factor() as f32
     }
 
+    /// Where the menu bar goes. A very low window and a full screen have none.
+    fn bar(&self) -> Area {
+        let PhysicalSize { width, height } = self.size;
+        let bar = self.metrics.cell_height + self.padding() as u32 / 2;
+        Area { x: 0, y: 0, width, height: if self.full || height < bar * 4 { 0 } else { bar } }
+    }
+
     /// Where the names of the tabs go, and the room below them for panes. One tab needs no name.
     fn areas(&self) -> (Area, Area) {
-        let PhysicalSize { width, height } = self.size;
+        let bar = self.bar();
+        let height = self.size.height - bar.height;
         let names = if self.tabs.count() > 1 { self.metrics.cell_height + self.padding() as u32 } else { 0 };
         let names = names.min(height);
-        (Area { x: 0, y: 0, width, height: names }, Area { x: 0, y: names, width, height: height - names })
+        (Area { y: bar.height, height: names, ..bar }, Area { y: bar.height + names, height: height - names, ..bar })
+    }
+
+    /// What the menus can work with.
+    fn now(&self) -> Now {
+        let selected = self.active().engine.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
+        Now { selected, tabs: self.tabs.count() > 1, panes: self.tabs.panes_in(self.tabs.shown()).len() > 1 }
     }
 
     fn room(&self) -> Area {
@@ -242,6 +262,7 @@ impl Open {
     /// Tell every shell how much room it has now.
     fn fit(&mut self, new_metrics: bool) {
         self.size = self.window.inner_size();
+        self.full = self.window.fullscreen().is_some();
         for (id, area) in self.tabs.all_places(self.room()) {
             let size = self.grid(area);
             if let Some(pane) = self.panes.get_mut(&id).filter(|pane| new_metrics || pane.size != size) {
@@ -342,6 +363,7 @@ impl App {
     fn arrange(&mut self) {
         let Some(open) = &mut self.open else { return };
         open.fit(false);
+        self.menu.take_if(|_| open.bar().height == 0);
         // The search belongs to one pane.
         self.search.pane.take_if(|pane| *pane != open.tabs.active());
         let now = self.focused.then_some(open.tabs.active());
@@ -458,6 +480,7 @@ impl App {
 
     fn type_text(&mut self, bytes: Vec<u8>) {
         self.help = false;
+        self.menu = None;
         self.marked = None;
         let Some(pane) = self.open.as_ref().map(Open::active) else { return };
         {
@@ -584,6 +607,7 @@ impl App {
     }
 
     fn run(&mut self, shortcut: Shortcut, events: &ActiveEventLoop) {
+        self.menu = None;
         let Some(open) = &mut self.open else { return };
         let text_size = open.text_size;
         let help = std::mem::take(&mut self.help);
@@ -688,6 +712,7 @@ impl App {
         match keys::encode(&press, mode) {
             Some(bytes) if action == Action::Release && !searching => pane.send(bytes),
             _ if action == Action::Release => {}
+            _ if self.menu.is_some() && !own => self.menu_key(&event.logical_key, event.physical_key, events),
             Some(_) if self.help && !own => {
                 // Only close it. It may hide a question that this key would answer.
                 self.help = false;
@@ -702,6 +727,55 @@ impl App {
             Some(bytes) if !own => self.type_text(bytes),
             _ => {}
         }
+    }
+
+    /// The menu whose name is under the mouse.
+    fn name_under_mouse(&self) -> Option<usize> {
+        let open = self.open.as_ref().filter(|_| self.mouse_inside)?;
+        menu::name_at(open.bar(), open.metrics.cell_width, self.mouse.x, self.mouse.y)
+    }
+
+    /// A key while a menu is open. One that the menu does not know closes it, and no more.
+    fn menu_key(&mut self, key: &Key, physical: PhysicalKey, events: &ActiveEventLoop) {
+        let (Some(menu), Some(open)) = (&mut self.menu, &self.open) else { return };
+        match key {
+            Key::Named(key @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => menu.step(*key == NamedKey::ArrowDown, open.now()),
+            Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) => menu.turn(*key == NamedKey::ArrowRight, open.now()),
+            Key::Named(NamedKey::Enter) => {
+                self.own_key = Some(physical);
+                return self.choose(events);
+            }
+            // Not a key that only changes others, such as Ctrl for a shortcut.
+            Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::AltGraph | NamedKey::Super | NamedKey::Meta | NamedKey::CapsLock) => return,
+            _ => (self.menu, self.own_key) = (None, Some(physical)),
+        }
+        self.dirty = true;
+    }
+
+    /// Do what the chosen row of the menu says, if it is of use now.
+    fn choose(&mut self, events: &ActiveEventLoop) {
+        let (Some(menu), Some(open)) = (&self.menu, &self.open) else { return };
+        if let Some(action) = menu.action(open.now()) {
+            self.run(action, events);
+        }
+    }
+
+    /// Press a button on the menu bar, or while a menu is open. The answer is whether that was
+    /// all it was for.
+    fn press_menu(&mut self, button: MouseButton) -> bool {
+        let Some(open) = &self.open else { return false };
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        if self.menu.is_none() && !open.bar().contains(x, y) {
+            return false;
+        }
+        let name = self.name_under_mouse().filter(|name| button == MouseButton::Left && self.menu.as_ref().is_none_or(|menu| menu.open != *name));
+        // In the menu, letting go of the button is what counts.
+        if !self.menu.as_ref().is_some_and(|menu| menu.contains(x, y)) {
+            self.menu = name.map(Menu::new);
+        }
+        self.help = false;
+        self.dirty = true;
+        true
     }
 
     /// Holding Shift, or Alt as in iTerm2, keeps the mouse for mterm while a program uses it.
@@ -728,7 +802,7 @@ impl App {
         let open = self.open.as_ref()?;
         let (x, y) = (self.mouse.x, self.mouse.y);
         let ready = self.focused && self.mouse_inside && self.mods.control_key() && self.grip.is_none() && self.held.is_none() && !self.selecting;
-        let covered = self.help || self.search.pane.is_some() && self.search.area.contains(x, y) || open.tabs.line_at(x, y, open.room()).is_some();
+        let covered = self.help || self.menu.is_some() || self.search.pane.is_some() && self.search.area.contains(x, y) || open.tabs.line_at(x, y, open.room()).is_some();
         if !ready || covered {
             return None;
         }
@@ -744,6 +818,7 @@ impl App {
         let Some(open) = &self.open else { return };
         let pointer = match open.tabs.line_at(self.mouse.x, self.mouse.y, open.room()) {
             _ if self.link.is_some() => CursorIcon::Pointer,
+            _ if self.menu.is_some() => CursorIcon::Default,
             Some((_, true)) => CursorIcon::ColResize,
             Some((_, false)) => CursorIcon::RowResize,
             None => CursorIcon::Default,
@@ -807,6 +882,10 @@ impl App {
     /// Use a button on what is not text: the tabs, and the lines between panes. Pressing it in
     /// a pane gives that pane the keyboard, and the pane then uses the button as well.
     fn take_hold(&mut self, button: MouseButton, events: &ActiveEventLoop) {
+        if self.press_menu(button) {
+            self.grip = Some(Grip::Done);
+            return;
+        }
         let under = self.under_mouse();
         let Some(open) = &mut self.open else { return };
         let (names, room) = open.areas();
@@ -852,6 +931,13 @@ impl App {
         if pressed && self.held.is_none() && !self.selecting {
             self.take_hold(button, events);
         }
+        // You can also press on the bar, go to a row and let go there.
+        if let (Some(menu), false, MouseButton::Left) = (&mut self.menu, pressed, button) {
+            if menu.contains(self.mouse.x, self.mouse.y) {
+                menu.point(self.mouse.x, self.mouse.y);
+                self.choose(events);
+            }
+        }
         if self.grip.is_some() {
             self.grip = self.grip.take().filter(|_| pressed);
             return;
@@ -890,9 +976,18 @@ impl App {
     }
 
     fn mouse_moved(&mut self, to: PhysicalPosition<f64>) {
-        let before = self.under_mouse();
+        let (before, name_before) = (self.under_mouse(), self.name_under_mouse());
         (self.mouse, self.mouse_inside) = (to, true);
         self.look_under_mouse();
+        let name = self.name_under_mouse();
+        self.dirty |= name != name_before;
+        if let Some(menu) = &mut self.menu {
+            match name.filter(|name| *name != menu.open) {
+                Some(name) => *menu = Menu::new(name),
+                None => self.dirty |= menu.point(to.x, to.y),
+            }
+            return;
+        }
         let under = self.under_mouse();
         let Some(open) = &mut self.open else { return };
         let room = open.room();
@@ -916,7 +1011,7 @@ impl App {
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
-        let (Some(open), Some((id, ..))) = (&self.open, self.under_mouse()) else { return };
+        let (Some(open), Some((id, ..)), None) = (&self.open, self.under_mouse(), &self.menu) else { return };
         let pane = &open.panes[&id];
         let mode = pane.mode();
         let reporting = mode.intersects(TermMode::MOUSE_MODE) && !self.own_mouse();
@@ -947,6 +1042,7 @@ impl App {
     fn draw(&mut self) {
         // What is under the mouse may have changed without the mouse.
         self.look_under_mouse();
+        let lit = self.menu.as_ref().map(|menu| menu.open).or_else(|| self.name_under_mouse());
         let Some(open) = &mut self.open else { return };
         self.dirty = false;
         self.drawn = Instant::now();
@@ -984,6 +1080,7 @@ impl App {
             }
         }
 
+        let (bar, now) = (open.bar(), open.now());
         if open.surface.resize(w, h).is_err() {
             return;
         }
@@ -1021,6 +1118,13 @@ impl App {
             canvas.area = room;
             screen::draw_help(&mut canvas, &mut self.text, size);
         }
+        if bar.height > 0 {
+            menu::draw_bar(&mut canvas, &mut self.text, &open.metrics, size, bar, lit);
+        }
+        if let Some(menu) = &mut self.menu {
+            canvas.area = Area { y: bar.height, height: open.size.height - bar.height, ..bar };
+            menu.draw(&mut canvas, &mut self.text, size, bar, now);
+        }
         open.window.pre_present_notify();
         let _ = buffer.present();
     }
@@ -1039,7 +1143,7 @@ impl App {
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
         let metrics = self.text.metrics(settings::FONT_SIZE * window.scale_factor() as f32);
         let (size, text_size) = (window.inner_size(), settings::FONT_SIZE);
-        let mut open = Open { window, title: "mterm".into(), surface, size, metrics, text_size, tabs: Tabs::new(0), panes: BTreeMap::new(), opened: 1 };
+        let mut open = Open { window, title: "mterm".into(), surface, size, full: false, metrics, text_size, tabs: Tabs::new(0), panes: BTreeMap::new(), opened: 1 };
         let listener = Listener { pane: 0, to: self.proxy.clone() };
         let pane = Pane::start(listener, open.grid(open.room()), &open.metrics, None).map_err(|e| format!("Could not start your shell: {e}"))?;
         open.panes.insert(0, pane);
@@ -1117,6 +1221,7 @@ impl ApplicationHandler<Signal> for App {
             WindowEvent::Focused(on) => {
                 self.focused = on;
                 self.focus_changed = Instant::now();
+                self.menu = None;
                 if let Some(open) = self.open.as_ref().filter(|_| on) {
                     // The tabs show you what is new.
                     open.panes.values().for_each(|pane| pane.status.lock().news = None);
@@ -1163,6 +1268,7 @@ impl ApplicationHandler<Signal> for App {
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
             WindowEvent::CursorLeft { .. } => {
+                self.dirty |= self.name_under_mouse().is_some();
                 self.mouse_inside = false;
                 self.look_under_mouse();
             }
